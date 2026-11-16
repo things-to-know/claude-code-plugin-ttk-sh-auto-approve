@@ -354,6 +354,14 @@ warn about.
     - `--help` lists the options below
   - It has no `make` target: `make` is for the repository's standard operations, such as the
     checks CI runs
+  - To count the git runs behind a verdict, run it with `GIT_TRACE=<file>`, a new file at an
+    absolute path, and count the file's `built-in: git` lines
+    - git traces nothing for a relative path, and warns only on stderr, which the hook discards
+    - git appends to the file, so a file an earlier run wrote counts that run's calls too
+    - It prompts: the hook refuses the assignment, and has no opinion on an `env` prefix
+    - Not `GIT_TRACE_SETUP`, which writes nothing for a run outside a repository
+      - On 2026-11-15 it showed none where `main` ran `git ls-remote --get-url origin` once, in a
+        project directory that is not a repository, while `GIT_TRACE` showed that run
 - A hook change ends with `tools/verdict_diff.py`, and its pull request lists every verdict that
   changed
   - Against the hook where `HEAD` left `origin/main`, as the pull request's diff compares:
