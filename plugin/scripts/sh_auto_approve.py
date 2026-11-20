@@ -2683,6 +2683,65 @@ def _arg_variants(
     return [list(variant) for variant in itertools.product(*choices) if list(variant) != args]
 
 
+def _check_variants(
+    check: Callable[[list[str]], None],
+    args: list[str],
+    arg_tokens: list[str],
+    spliced: list[bool],
+    parts: list[tuple[str, str]],
+    known_values: dict[str, list[str] | None],
+) -> None:
+    """Run `check` on each argument list `_arg_variants` gives, naming the list in a refusal."""
+    for variant in _arg_variants(args, arg_tokens, spliced, parts, known_values):
+        try:
+            check(variant)
+        except NotReadOnly as error:
+            raise type(error)(
+                f"{error}, with the values this command sets: {' '.join(variant)}"
+            ) from None
+
+
+def _a_value_may_start_an_option(
+    args: list[str],
+    arg_tokens: list[str],
+    spliced: list[bool],
+    parts: list[tuple[str, str]],
+    known_values: dict[str, list[str] | None],
+) -> bool:
+    """Whether a value the command sets can start one of `args` with `-`, as `_arg_variants` reads.
+
+    A check that reads options alone, as `_check_grep` does, skips every word that isn't one, so
+    only such a value makes a list `_arg_variants` gives read differently from `args`.
+
+    Only a word's first character decides, so each value is read as its kind alone: empty, which
+    leaves the first character to what follows, starting with `-`, or anything else. A name used
+    twice in one word then gives at most 9 shapes, where its values would give their square. A word
+    with more shapes than `_word_shapes` reads even so counts, for `_arg_variants` to give no
+    opinion.
+    """
+    kinds = {
+        name: None if values is None else list(dict.fromkeys(map(_first_character_kind, values)))
+        for name, values in known_values.items()
+    }
+    for arg, token, was_spliced in zip(args, arg_tokens, spliced, strict=True):
+        if was_spliced or "$" not in arg:
+            continue
+        shapes = _word_shapes(token, parts, kinds)
+        if shapes is None:
+            return True
+        read = [s for s in shapes if UNREAD_VALUE not in s and OPERATOR_VALUE not in s]
+        if any(shape.startswith("-") for shape in read):
+            return True
+    return False
+
+
+def _first_character_kind(value: str) -> str:
+    """``value`` as `_a_value_may_start_an_option` reads it: empty, ``-``, or another character."""
+    if not value:
+        return ""
+    return "-" if value.startswith("-") else "x"
+
+
 def _value_is_literal_non_flag(
     token: str, parts: list[tuple[str, str]], known_values: dict[str, list[str] | None]
 ) -> bool:
@@ -4548,6 +4607,61 @@ def _check_find(args: list[str]) -> None:
             raise NotReadOnly(f"find -printf field wider than {PRINTF_WIDTH_CAP}")
 
 
+# ugrep's options that run a program, write a file, or take options or the paths to search from
+# a file, by their long names, from ugrep 7.8.4's `--help`. In Claude Code's Bash tool `grep` is
+# a function that runs the ugrep embedded in Claude Code, and a startup file's alias can make it
+# ugrep as well. The function hands each of them to GNU grep, where it fails, except `--from` and
+# `--query`. GNU grep has none of them, and ugrep reads no abbreviation of a long option.
+UGREP_REFUSED_OPTIONS = {
+    "--config": "takes its options from a file",
+    "--filter": "runs a program on each file it searches",
+    "--filter-magic-label": "picks the files a --filter runs on",
+    "--from": "searches each path a file lists, which no word of the command names",
+    "--pager": "runs a program on its output",
+    "--query": "starts an interactive search that can run --view",
+    "--save-config": "writes a file",
+    "--view": "names the program --query runs",
+}
+
+# The names a command may run ugrep by, for `_check_grep`
+GREP_NAMES = frozenset({"grep", "egrep", "fgrep"})
+
+
+def _check_grep(args: list[str]) -> None:
+    """Refuse ugrep's options in `UGREP_REFUSED_OPTIONS`, and `-Q`, `--query` in short.
+
+    `---FILE` is `--config=FILE`. A word that the flag before it takes, as in `-e --from`, is not
+    read as an option, nor any word after `--`. A flag that takes a value only attached, such as
+    `--group-separator` in ugrep, takes no word. `_check_command` reads each list again with the
+    values the command sets in place, as written and unsplit. A word the shell builds is not read,
+    as for any program `EXPANSION_UNSAFE` leaves out, nor an operation on a value, as `${a#x}`, nor
+    a value bash splits: `PolicyStillUndecided` in the tests records that residual.
+    """
+    spec = READER_SPECS["grep"]
+    values = spec["values"] | spec["files"]
+    takes_next = False
+    for arg in args:
+        if takes_next:
+            takes_next = False
+            continue
+        if arg == "--":
+            return
+        if not arg.startswith("-") or arg == "-":
+            continue
+        if arg.startswith("---"):
+            raise NotReadOnly(f"ugrep's ---FILE, which is --config=FILE: {arg}")
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in UGREP_REFUSED_OPTIONS:
+                raise NotReadOnly(f"ugrep's {name}, which {UGREP_REFUSED_OPTIONS[name]}: {arg}")
+            takes_next = not equals and name in values
+            continue
+        letters = _short_letters(arg, values)
+        if "Q" in letters:
+            raise NotReadOnly(f"ugrep's -Q, which {UGREP_REFUSED_OPTIONS['--query']}: {arg}")
+        takes_next = len(letters) == len(arg) - 1 and f"-{letters[-1]}" in values
+
+
 def _check_jq(args: list[str]) -> None:
     r"""Validate jq: a filter language with no write and no exec, given two restrictions.
 
@@ -5134,6 +5248,16 @@ def _check_command(
                 f"{_expand(word, parts)}"
             )
 
+    # ugrep's options under each name `grep` may run ugrep by, see `_check_grep`: as written, and
+    # with the values the command sets in place, as a validator's below, since `o=from; grep
+    # --$o=- x` is `grep --from=- x`. Only where a value can start a word with `-`, the one case
+    # that changes which words `_check_grep` reads as options: the lists multiply, so a loop
+    # that uses its name twice would reach `MAX_WORD_SHAPES` at 9 values
+    if program in GREP_NAMES:
+        _check_grep(args)
+        if _a_value_may_start_an_option(args, arg_tokens, spliced, parts, known_values):
+            _check_variants(_check_grep, args, arg_tokens, spliced, parts, known_values)
+
     # Fail-closed dispatch: either a dedicated validator, a purely read-only program, or reject
     if program in PROGRAM_VALIDATORS:
         PROGRAM_VALIDATORS[program](args)
@@ -5141,13 +5265,9 @@ def _check_command(
         # a word can be another flag: `q=o; sort -${q}ut in` is `sort -out in`, and
         # `q=''; r=-o; sort ${q}${r}ut in` is too. Each list the program can get is read again.
         if program in EXPANSION_UNSAFE or program == "printf":
-            for variant in _arg_variants(args, arg_tokens, spliced, parts, known_values):
-                try:
-                    PROGRAM_VALIDATORS[program](variant)
-                except NotReadOnly as error:
-                    raise type(error)(
-                        f"{error}, with the values this command sets: {' '.join(variant)}"
-                    ) from None
+            _check_variants(
+                PROGRAM_VALIDATORS[program], args, arg_tokens, spliced, parts, known_values
+            )
         if program == "printf":
             _check_printf_unread_format(args, arg_tokens, parts, known_values)
     elif program not in READ_ONLY:
