@@ -64,7 +64,7 @@ TEST_ARGS ?=
 
 # The Python versions `test-all-python-matrix` runs the tests on: those in CI's test matrix
 # Warning: keep in sync with `.github/workflows/ci.yml` (`jobs.test.strategy.matrix.python`)
-TEST_PYTHON_VERSIONS ?= 3.12 3.13 3.14 3.15
+TEST_PYTHON_VERSIONS ?= 3.13 3.14 3.15
 
 PY_FILES = $(shell git ls-files '*.py')
 MD_FILES = $(shell git ls-files '*.md')
