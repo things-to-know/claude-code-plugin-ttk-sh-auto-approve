@@ -381,8 +381,12 @@ warn about.
     every row below it in a collapsed `<details>`
   - Until #93 is fixed, a test that patches a hook function lists its commands as changed, and
     fails under the earlier hook
-    - On `b9ed9c5`: 7 failures in `CurlStopsAtTheListedSites`, and 3 curl verdicts, all listed
-      in #93; a run against the branch's own `HEAD` lists the same
+    - On `375cd3d` and `3e5130c`: 15 failures, 7 in `CurlStopsAtTheListedSites` and 8 in
+      `ReadsWhereAReadRuleAllows`, and 13 verdicts: 3 `curl` rows, and 10 `cat`, `grep -r` and
+      `ls` rows under a `readonly_hook_read_rules_*` directory, all listed in #93
+    - Comparing the base hook with itself lists the same, as a run against the branch's own `HEAD`
+      does: `python3 -I -B tools/verdict_diff.py --base <rev>`, in a checkout whose `plugin` and
+      `tests` match `<rev>`
 - Reproduce a gap that reaches a credential store against a fake store, never the real `~/.ssh`,
   `~/.aws` or another
   - While a link to a real store sits in a directory the hook approves reads from, such as the
