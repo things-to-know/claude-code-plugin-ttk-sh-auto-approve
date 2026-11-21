@@ -30,6 +30,8 @@ insists on its own filename, symlink to this file rather than copying it.
 - `tools/tests_against.py` runs chosen tests of `tests/test_sh_auto_approve.py` against the
   working copy's hook and against another, a revision's or a file, and prints each result, such as
   a finding's test failing on the hook a review read
+- `tools/transcript_calls.py` counts the Bash calls whose command matches a regular expression, in
+  every transcript on the machine, by session and by how Claude Code decided each
 - `pyproject.toml` and `uv.lock` pin the dev tools (`coverage`, `ruff`), which `uv` installs
   into `.venv`; neither ships
 - `docs/` holds the guides that would grow `README.md` too long: installing from a clone, and
