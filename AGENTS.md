@@ -330,6 +330,8 @@ warn about.
       `uv python install 3.12` if that version is missing
   - zsh: `make test` skips `DifferentialAgainstZsh` when `zsh` isn't on `PATH`. CI installs zsh
     and sets `SH_AUTO_APPROVE_REQUIRE_ZSH=1`, which turns that skip into a failure.
+    - With zsh on `PATH` the variable changes nothing: a local `make check` runs the differential
+      without it
   - `make test-coverage` runs the tests under Coverage.py and lists, for each hook, the lines and
     branches no test runs, in the hooks the tests run as separate processes too
     - It sets no minimum, so only a failing test fails it
