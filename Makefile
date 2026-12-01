@@ -226,8 +226,9 @@ lint-editorconfig: ## Check every tracked file against .editorconfig
 	@$(call path-or-container,editorconfig-checker,${EDITORCONFIG_CHECKER_IMAGE},/check,ro,${ARGS})
 
 .PHONY: lint-sh
+# shellcheck fails when given no file
 lint-sh: ## Lint shell scripts with shellcheck
-	@$(call path-or-container,shellcheck,${SHELLCHECK_IMAGE},/mnt,ro,${SH_FILES})
+	@$(if ${SH_FILES},$(call path-or-container,shellcheck,${SHELLCHECK_IMAGE},/mnt,ro,${SH_FILES}),:)
 
 .PHONY: lint-gh-workflows
 lint-gh-workflows: ## Lint the GitHub Actions workflows with actionlint

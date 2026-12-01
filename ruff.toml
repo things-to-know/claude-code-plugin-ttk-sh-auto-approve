@@ -78,3 +78,5 @@ convention = "pep257"
     "SLF001",
     "T201",
 ]
+# A CI step: what it prints is its job's log
+"ci/*.py" = ["T201"]
