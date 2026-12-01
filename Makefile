@@ -239,10 +239,6 @@ lint-json: ## Check that every JSON file parses
 		${PYTHON} -m json.tool "$${file}" >/dev/null || { echo "invalid JSON: $${file}" >&2; exit 1; }; \
 	done
 
-.PHONY: validate
-validate: ## Run `claude plugin validate` (needs `claude` on PATH)
-	bash ci/validate-plugin.sh plugin
-
 # For a .venv that broke, e.g. when the Python it was made with is gone. It holds only what
 # uv.lock pins, so nothing is lost.
 .PHONY: delete-venv

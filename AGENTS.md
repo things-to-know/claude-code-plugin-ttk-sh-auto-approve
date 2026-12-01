@@ -311,12 +311,13 @@ version, so CI runs `ci/validate-plugin.sh`, which fails on every other warning.
   - The lint targets read `git ls-files`, so a new file goes unchecked until it is committed:
     pass it, as in `make lint-py PY_FILES='<file>'`
   - For exactly CI's checks: `make check LINTERS_FROM_IMAGES=1`,
-    `SH_AUTO_APPROVE_REQUIRE_ZSH=1 make test-all-python-matrix` and `make validate`
+    `SH_AUTO_APPROVE_REQUIRE_ZSH=1 make test-all-python-matrix` and
+    `bash ci/validate-plugin.sh plugin`
   - `make` runs `ruff` and `coverage` through `uv`, which has to be on `PATH`: from `.venv`, at
     the version `uv.lock` pins
     - `pyproject.toml` lists the dev tools; after changing it, `make compile-deps` relocks
-  - `make validate` runs `claude plugin validate` through `ci/validate-plugin.sh` and needs
-    `claude` on `PATH`; `make check` leaves it out.
+  - `bash ci/validate-plugin.sh plugin` runs `claude plugin validate` and needs `claude` on `PATH`;
+    `make check` leaves it out.
   - Python version testing:
     - CI tests every Python version in its matrix
     - `make test` runs your `python3`
@@ -335,6 +336,8 @@ version, so CI runs `ci/validate-plugin.sh`, which fails on every other warning.
   checks what CI does
   - A new check gets a target first, and then a CI step that calls it
   - Steps that only set up the runner, such as installing Python, uv or Claude Code, run directly
+  - Except `claude plugin validate`, which needs `claude` and which `make check` leaves out: its
+    step runs `bash ci/validate-plugin.sh plugin`, as a local run does
 - The `main` ruleset requires a single check, `ci passed`, which fails unless every other CI job
   succeeded
   - A new job goes in the `needs` of `ci-passed`, or a PR can merge with that job failing
