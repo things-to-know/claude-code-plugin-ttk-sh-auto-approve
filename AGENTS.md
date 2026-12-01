@@ -348,15 +348,21 @@ version, so CI runs `ci/validate-plugin.sh`, which fails on every other warning.
     - `--help` lists the options below
   - It has no `make` target: `make` is for the repository's standard operations, such as the
     checks CI runs
-- A hook change ends with `make verdict-diff`, and its pull request lists every verdict that
+- A hook change ends with `tools/verdict_diff.py`, and its pull request lists every verdict that
   changed
+  - Against the hook where `HEAD` left `origin/main`, as the pull request's diff compares:
+    `git fetch origin main`, then
+    `b="$(git merge-base HEAD origin/main)" && python3 -I -B tools/verdict_diff.py --base "$b"`
+    - The `&&` stops at a failed `git merge-base`: an empty `--base` reads the hook from the
+      index, so the run would list nothing the branch changed
+    - `--base <revision>` compares with another revision's hook
+    - `--before <file>` compares with a file, and asks only the working copy's tests: a case the
+      change deletes or rewrites isn't compared
   - A refactor changes none
     - It compares only what the tests ask `_classify` in their own process: not how `main`
       builds the context, such as `_project_root`, nor what the `HookProtocol` tests send the
       hook as a separate process
     - A test that fails or errors asks nothing after its failure, and it names each on stderr
-  - It compares with the hook where `HEAD` left `origin/main`, which it fetches first;
-    `BASE=<revision>` compares with another
   - Past a dozen rows: a summary table, one example per issue or cause with its count, and
     every row below it in a collapsed `<details>`
   - Until #93 is fixed, a test that patches a hook function lists its commands as changed, and
