@@ -44,7 +44,7 @@ insists on its own filename, symlink to this file rather than copying it.
       entry or the session's scratchpad, `grep -r` included
     - And one a project's `Read()` allow rule names, unless a `Read()` deny or ask rule matches
       it; see `Read()` below
-    - README § "Secrets inside your project" tells users what still stops it
+    - The README's section "Secrets inside your project" tells users what still stops it
   - Known gap: a link a command makes before it reads through it
     - Both layers resolve a path through the links on disk, and through each link an `ln` in
       the same command makes (`_record_planned_links`)
@@ -228,7 +228,7 @@ insists on its own filename, symlink to this file rather than copying it.
       negation only for deny and ask rules
     - From the project's settings, the user's and the managed ones, as for `curl`
     - From those grants only: not from the project, its `additionalDirectories` or the
-      scratchpad, which README § "Secrets inside your project" covers
+      scratchpad, which the README's section "Secrets inside your project" covers
     - A directory is withheld where a rule matches anything below it, read from the disk
       (`_withheld_below`)
       - Past `MAX_WALKED_ENTRIES` entries, it is withheld
@@ -496,6 +496,26 @@ other change: where a fix rewrote content that was correct, revert it and adjust
     something stays open means `Refs`
   - #127, 2026-11-20: its commit and body said `Fixes #114`, while its own `AGENTS.md` named #114
     for the question it leaves open
+
+## Writing
+
+For this file, commit messages, and issue and PR bodies and comments:
+
+- ASCII only: no emoji, and no arrow, em dash or section sign for style
+  - Check a draft with `grep -n -P '[^\x00-\x7f]' <file>`
+    - It needs GNU grep: BSD grep, as on macOS, has no `-P`, and lists nothing
+    - `perl -ne 'print "$.: $_" if /[^\x00-\x7f]/' <file>` lists the same lines with either
+- An issue or PR body, or a comment on either, opens with
+  `_Generated with [Claude Code](https://claude.com/claude-code)_`, not with a closing attribution
+  line that holds an emoji
+- One fact per bullet, its reason after a colon
+  - Evidence, a consequence or an exception goes in a nested bullet
+- Tables with aligned columns, a `|` inside a cell escaped as `\|`
+- A PR description describes the change as it stands at its head, not how it got there
+  - No section per review, and no line that maps an old commit hash to a new one: the threads
+    hold that
+  - What a review found and the PR leaves goes under its costs or what it leaves out, as the
+    gap and its issue
 
 ## Reviews
 
