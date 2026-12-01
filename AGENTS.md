@@ -522,7 +522,25 @@ For this file, commit messages, and issue and PR bodies and comments:
 - Answer each review thread with a reply that names the fix in this PR, the issue that holds
   what the PR leaves, or the reason it stays
   - "Partly done, this PR leaves the rest" answers it only once a reply names that issue
+- A reply names the fix by its commit's subject, never by hash or number: a rewrite renames the
+  one, and a commit inserted before it shifts the other
+- A reply claims no more than the commands it ran, each named with its verdict
+- A reviewer whose re-run changes a finding's rows or its fix edits that comment, rather than
+  leaving the first version beside a reply
+  - Only a comment that same session posted, itself or through its review subagent, told by the
+    id it recorded when it posted it
+    - The account is shared, so a comment's author doesn't tell a session's own from the
+      operator's or another session's
+  - Any other comment is never edited: it gets a reply
 - Leave the thread open: whether the reply settles it is the reviewer's to judge
+- A re-review starts from the earlier round's threads: it re-runs the claim of each reply that
+  names a fix in this PR, its rows and its tests, on the head, and resolves each thread whose
+  fix holds
+  - The fixer resolves a thread on its own reply only when the operator asks: answering a review,
+    an agent is the fixer, not the reviewer
+  - A thread whose reply names an issue is resolved, when the operator asks, once that issue
+    holds the finding's rows, mechanism and fix: a row it lacks goes into the issue first, run
+    on both hooks
 - A PR merges only once every thread is answered and resolved, by the reviewer, or by an agent
   when the operator asks
 
