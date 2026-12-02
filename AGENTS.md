@@ -20,7 +20,7 @@ insists on its own filename, symlink to this file rather than copying it.
   and `.../scripts/ensure_final_newline.py` after every `Write` and `Edit` (exec form, so the path
   needs no quoting)
 - `tests/test_hook_contract.py` runs both hooks exactly as `hooks.json` defines them
-- `ci/validate-plugin.sh` wraps `claude plugin validate` (see "No `version`").
+- `ci/validate_plugin.py` wraps `claude plugin validate` (see "No `version`").
 - `tools/explain.py` prints the hook's verdict and reason for each command, for a given
   session (see [Develop](#develop))
 - `tools/synthetic_transcript.py` made `tests/fixtures/transcript.jsonl` out of a real
@@ -295,7 +295,9 @@ users get is derived from the commit sha pinned in the catalog entry, so a
 release is a catalog change. A `version` field would override the pin, and a
 sha bump without a version bump would then leave users on the old copy.
 Consequence: `claude plugin validate --strict` always fails on the missing
-version, so CI runs `ci/validate-plugin.sh`, which fails on every other warning.
+version, so CI runs `ci/validate_plugin.py`, which fails on every other warning, as `--json`
+reports them, and on a `version` that `plugin.json` sets, which `claude plugin validate` doesn't
+warn about.
 
 ## Develop
 
@@ -312,11 +314,12 @@ version, so CI runs `ci/validate-plugin.sh`, which fails on every other warning.
     pass it, as in `make lint-py PY_FILES='<file>'`
   - For exactly CI's checks: `make check LINTERS_FROM_IMAGES=1`,
     `SH_AUTO_APPROVE_REQUIRE_ZSH=1 make test-all-python-matrix` and
-    `bash ci/validate-plugin.sh plugin`
+    `python3 -I ci/validate_plugin.py plugin`
   - `make` runs `ruff` and `coverage` through `uv`, which has to be on `PATH`: from `.venv`, at
     the version `uv.lock` pins
     - `pyproject.toml` lists the dev tools; after changing it, `make compile-deps` relocks
-  - `bash ci/validate-plugin.sh plugin` runs `claude plugin validate` and needs `claude` on `PATH`;
+  - `python3 -I ci/validate_plugin.py plugin` runs `claude plugin validate` and needs `claude`
+    on `PATH`;
     `make check` leaves it out.
   - Python version testing:
     - CI tests every Python version in its matrix
@@ -337,7 +340,7 @@ version, so CI runs `ci/validate-plugin.sh`, which fails on every other warning.
   - A new check gets a target first, and then a CI step that calls it
   - Steps that only set up the runner, such as installing Python, uv or Claude Code, run directly
   - Except `claude plugin validate`, which needs `claude` and which `make check` leaves out: its
-    step runs `bash ci/validate-plugin.sh plugin`, as a local run does
+    step runs `python3 -I ci/validate_plugin.py plugin`, as a local run does
 - The `main` ruleset requires a single check, `ci passed`, which fails unless every other CI job
   succeeded
   - A new job goes in the `needs` of `ci-passed`, or a PR can merge with that job failing
