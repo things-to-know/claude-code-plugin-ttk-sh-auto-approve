@@ -7858,9 +7858,10 @@ READER_SPECS = {
             "--devices",
             "--directories",
             "--binary-files",
-            "--group-separator",
         },
-        "attached_values": {"--color", "--colour"},
+        # GNU grep takes the next word for `--group-separator`, but the ugrep that Claude Code's
+        # `grep` function runs takes its value only after `=`, so the word after it may be a file
+        "attached_values": {"--color", "--colour", "--group-separator"},
         "files": {"-f", "--file", "--exclude-from"},
     },
     "sed": {
