@@ -122,6 +122,36 @@ For example:
 - The hook doesn't read an allow rule of the managed settings: it leaves a Bash read of what one
   names to Claude Code
 
+## Repositories that have git run a program
+
+git runs the programs its repository's config names, such as `core.fsmonitor` on `git status`,
+and some of its hooks. So before the hook approves a git command, it asks git which keys the
+repository sets in its own config, and where its hooks are:
+
+- It approves git where the repository sets only keys it knows to name no program: what
+  `git init`, `git clone`, `git clone --recurse-submodules` and `git push -u` write, with or
+  without `--no-tags`, `--mirror` or `--object-format`, `user.name` and `user.email`, `gc.auto`,
+  and `core.hooksPath`
+- Any other key leaves every git command there to your rules and to Claude Code, as in a
+  repository with `git lfs install --local`, a partial clone or `core.worktree`, and inside a
+  submodule, whose own git directory sets `core.worktree`
+- `core.sshCommand`, `core.gitProxy` and `remote.<name>.uploadpack` only leave the commands that
+  contact a remote, `git ls-remote` and `git remote show`
+- A `post-index-change` hook, which `git status` runs, leaves every git command there too
+- Your own config is trusted: `~/.gitconfig`, the system's, and what the environment sets
+  - But for a `core.hooksPath` it sets to a relative path, which names a directory of each
+    repository: the hook reads that directory as the repository's own
+
+A rule such as `Bash(git status)` in the project's settings still approves its command there.
+
+This doesn't stop every git read there: Claude Code 2.1.334 runs `git status`, `git log -1` and
+`git diff` through its own set of read-only commands, with no prompt, whether the hook approves
+them or says nothing, and git then runs the program. What the hook decides is the git commands
+Claude Code would prompt for, such as `git -C <dir> status`, and those it approves by your rules
+beside its own reads.
+[Issue 206](https://github.com/things-to-know/claude-code-plugin-ttk-sh-auto-approve/issues/206)
+proposes having the hook ask in such a repository.
+
 ## `curl`
 
 The approval hook also approves a `curl` GET of one page on a site the project lists, such as

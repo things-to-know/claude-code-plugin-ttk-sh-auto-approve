@@ -55,6 +55,45 @@ insists on its own filename, symlink to this file rather than copying it.
     is a package of a larger repository
     - The hook measures each path git takes, but not what a subcommand reads with none:
       `git log -p` and `git diff` read the whole repository
+  - git runs what its repository names: a program in its config, as `core.fsmonitor` on
+    `git status`, or a hook
+    - A repository gets there with no prompt: as an archive that holds its `.git`, or file by
+      file through the `Write` tool, into the scratchpad too (#104)
+    - So before approving a git command the hook asks git, from each directory the command may
+      run in, which keys the repository sets and where its hooks are (`_check_git_repository`)
+      - `git config --list --show-scope` and `git rev-parse --git-path hooks`, which start no
+        program the config names: `test_asking_git_runs_no_program_the_config_names`
+    - A key `GIT_CONFIG_KEYS` lacks is no opinion, for every git command
+      - An allowlist: a key a later git adds prompts
+      - At a cost: in a repository with LFS's local filters, a partial clone or `core.worktree`,
+        which a submodule's own git directory sets, the hook approves no git command, so those
+        Claude Code doesn't run itself prompt
+      - A submodule's keys in the superproject's config are on the list, but not `update`, which
+        `git submodule update` runs as a command
+    - `core.sshCommand`, `core.gitProxy` and `remote.<name>.uploadpack` are no opinion only for
+      a command that contacts a remote
+    - A hook a read runs, `post-index-change`, is no opinion where the hooks directory holds it
+      (`GIT_READ_HOOKS`)
+    - The system's config, the user's and the environment's are the operator's own, and so is a
+      hooks directory they name by an absolute path
+      - A relative one names a directory of each repository, which decides what it holds
+    - A directory the command may run in that isn't there is no opinion: git can't be asked
+      there, and a program before git in the command may make it, as `tar x` under a rule
+      - At a cost: the directories are an over-approximation, so a `cd` target the shell never
+        stands in counts too, as `./scripts` in `cd ./plugin && cd ./scripts && git log -1`, and
+        `./build` in `git log -1; cd ./build && ls`
+    - Known gap: a nested repository the index holds as a gitlink, an initialized submodule
+      among them, where `git status` and `git diff` run git under its config (#179)
+    - Known gap: a key the operator's scope lists is trusted wherever its file is, as a file in
+      the read roots that `~/.gitconfig` links to or includes, which a session can write
+    - Known gap: Claude Code 2.1.334 runs `git status`, `git log -1` and `git diff` through its
+      own read-only set, with no hook and no rule, whether the hook approves them or says nothing
+      (#206)
+      - So the check decides what Claude Code would prompt for, such as `git -C <dir> status`,
+        and what the hook approves by an operator's rule beside its own reads
+    - Known gap: a directory `CDPATH` may take a `cd` to, where git isn't asked (#118)
+    - `gh` isn't held to it: the git commands gh 2.104.0 ran to find its repository started
+      neither a `core.fsmonitor` nor a `post-index-change`
   - A reader that follows links while it recurses, such as `grep -R`, reads where they lead
     - Both layers walk its directory operands for links (`LINK_FOLLOWERS`), every entry,
       ignore files or not
