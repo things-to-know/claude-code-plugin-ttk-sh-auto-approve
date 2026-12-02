@@ -302,7 +302,10 @@ spec.loader.exec_module(hook)
 # `ARepresentativeRuleFile` is the class that reads one shaped like a real file.
 #
 # It reaches the subprocess cases through the environment too, which is deliberate: the
-# hook is exec'd with this environment, so `HookProtocol` sees the same single tier.
+# hook is exec'd with this environment, so `HookProtocol` sees the same single tier. While it is
+# set, the hook reads no `Read()` allow rule from the user's own settings either, so that no
+# case passes or fails on what the machine's `~/.claude/settings.json` grants: `users_rules`
+# unsets it, against a user's file it writes itself.
 os.environ[hook.SETTINGS_ENV] = ""
 
 # The scratchpad of the session every case runs in, as the payload's `scratchpad_dir` names it:
@@ -5411,10 +5414,53 @@ def read_layout(*, user=None, managed=None):
         shutil.rmtree(root, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def users_rules(root: Path, permissions: dict, *, config_dir: Path | None = None):
+    """The read scope with `permissions` as the user's own settings, in `read_layout`'s `root`.
+    Yields the project's root, `root/project`.
+
+    `SETTINGS_ENV` is unset, as in a session, so the hook reads the user's file, from
+    `config_dir`, which the test names in `CLAUDE_CONFIG_DIR`, or else `~/.claude`, and the
+    project's two, from `root/project`, which holds none unless the test writes one there. No
+    trust record names it: Claude Code applies its deny and ask rules only. The session loaded
+    every setting source.
+    """
+    project = root / "project"
+    project.mkdir(exist_ok=True)
+    directory = config_dir or root / "home" / ".claude"
+    directory.mkdir(parents=True, exist_ok=True)
+    settings = directory / "settings.json"
+    settings.write_text(json.dumps({"permissions": permissions}))
+    previous = os.environ.pop(hook.SETTINGS_ENV)
+    try:
+        with (
+            unittest.mock.patch.object(hook, "REPO_ROOT", project),
+            unittest.mock.patch.object(hook, "_SETTING_SOURCES", hook.SETTING_SOURCES),
+        ):
+            yield project
+    finally:
+        os.environ[hook.SETTINGS_ENV] = previous
+        settings.unlink(missing_ok=True)
+
+
+def read_rules_in(where: str, root: Path, allow=(), config_dir: Path | None = None):
+    """`allow` in the project's settings, with `operator_rules`, or the user's, with
+    `users_rules`, as `where` names them: `project` or `user`. `config_dir` is where the user's
+    file goes, as `users_rules` takes it."""
+    if where == "project":
+        return operator_rules(allow=allow)
+    return users_rules(root, {"allow": list(allow)}, config_dir=config_dir)
+
+
+# Where `read_rules_in` puts a rule
+READ_RULE_FILES = ("project", "user")
+
+
 class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
     """#114: a `Read()` allow rule of the project's settings files grants Claude Code's own file
     tools a read, and the hook left the same read through Bash to a prompt: `cat`, `grep` or
-    `git -C` in another session's scratchpad, or under `~/.claude/plugins`.
+    `git -C` in another session's scratchpad, or under `~/.claude/plugins`. And so did one of the
+    user's own settings, such as `Read(~/.claude/CLAUDE.md)`.
 
     `Read(//<dir>/**)` and `Read(~/<dir>/**)` now add the directory to the read scope, as an
     `additionalDirectories` entry does and with its exclusions, and `Read(//<file>)` that file
@@ -5469,6 +5515,164 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                 self.assert_no_opinion("cat ~/.cache/y.json", "beside the directory")
                 self.assert_no_opinion("ls ~/.cache", "its parent")
 
+    def test_a_rule_in_the_users_settings(self):
+        """The user's own settings file grants as the project's do, and where Claude Code applies
+        it: in a workspace with no trust record, where the project's allow rules grant nothing,
+        and from `CLAUDE_CONFIG_DIR` where that names a directory. `Read(~/.claude/CLAUDE.md)` is
+        the rule #114 names."""
+        with read_layout() as root:
+            tmp = root / "tmp"
+            claude = root / "home" / ".claude"
+            (claude / "CLAUDE.md").write_text("x\n")
+            (claude / ".credentials.json").write_text("{}\n")
+            pairs = (
+                (f"cat {tmp}/other/a.txt", f"cat {tmp}/sibling/a.txt"),
+                (f"grep -r x {tmp}/other", f"grep -r x {tmp}"),
+                (f"ls {tmp}/other", f"cat {tmp}/other/../sibling/a.txt"),
+                ("cat ~/.claude/CLAUDE.md", "ls ~/.claude"),
+            )
+            grants = [read_rule(tmp / "other", "/**"), "Read(~/.claude/CLAUDE.md)"]
+            with users_rules(root, {}):
+                for approved, _ in pairs:
+                    with self.subTest(approved=approved, rule=False):
+                        self.assert_no_opinion(approved, "the control: no rule")
+            with users_rules(root, {"allow": grants}) as project:
+                for approved, refused in pairs:
+                    with self.subTest(approved=approved):
+                        self.assert_allowed(approved, "the user's rule names it")
+                        self.assert_no_opinion(refused, "beside what it names")
+                self.assert_allowed(f"wc -l < {tmp}/other/a.txt", "a `<` inside it")
+                self.assert_refused(f"wc -l < {tmp}/sibling/a.txt", "a `<` outside it")
+                self.assert_refused("cat ~/.claude/.credentials.json", "a credential store")
+                self.assert_refused("grep -r x ~/.claude", "the rule covers CLAUDE.md alone")
+                self.assert_no_opinion(f"git -C {tmp}/other/repo log -1", "git's config in no root")
+                self.assert_refused(f"git -C {tmp}/other/repo push", "a write, wherever it points")
+                (project / ".claude").mkdir()
+                untrusted = {"permissions": {"allow": [read_rule(tmp / "sibling", "/**")]}}
+                (project / ".claude" / "settings.json").write_text(json.dumps(untrusted))
+                self.assert_allowed(f"cat {tmp}/other/a.txt", "the user's file needs no trust")
+                self.assert_no_opinion(f"cat {tmp}/sibling/a.txt", "the project's file does")
+                trust = {"projects": {str(project): {"hasTrustDialogAccepted": True}}}
+                (root / "home" / ".claude.json").write_text(json.dumps(trust))
+                self.assert_allowed(f"cat {tmp}/sibling/a.txt", "the control: a trust record")
+            config = root / "config"
+            with unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: str(config)}):
+                with users_rules(root, {"allow": grants}):
+                    self.assert_no_opinion(
+                        f"cat {tmp}/other/a.txt", "CLAUDE_CONFIG_DIR replaces ~/.claude"
+                    )
+                with users_rules(root, {"allow": grants}, config_dir=config):
+                    self.assert_allowed(f"cat {tmp}/other/a.txt", "CLAUDE_CONFIG_DIR's file")
+
+    def test_a_rule_withholds_from_the_users_grant(self):
+        """What withholds from a project's grant withholds from a user's: a deny or ask rule, or
+        a negated allow rule, of the user's file, of the project's, whose deny and ask rules
+        Claude Code applies untrusted, or of a managed one. And nothing is granted while managed
+        settings keep only their own rules, or while a file the hook reads can't be read."""
+        with read_layout() as root:
+            tmp = root / "tmp"
+            grant = read_rule(tmp / "other", "/**")
+            rule = read_rule(tmp, "/other/a.txt")
+            managed_file = root / "managed" / "managed-settings.json"
+            for where, user, project, managed in (
+                ("the user's deny", {"deny": [rule]}, None, None),
+                ("the user's ask", {"ask": [rule]}, None, None),
+                ("the user's negation", {"allow": [f"Read(!/{tmp}/other/a.txt)"]}, None, None),
+                ("the project's deny", {}, {"deny": [rule]}, None),
+                ("the project's ask", {}, {"ask": [rule]}, None),
+                ("the managed deny", {}, None, {"permissions": {"deny": [rule]}}),
+            ):
+                permissions = {**user, "allow": [grant, *user.get("allow", [])]}
+                with self.subTest(where=where), users_rules(root, permissions) as directory:
+                    project_file = directory / ".claude" / "settings.json"
+                    try:
+                        if project is not None:
+                            project_file.parent.mkdir(exist_ok=True)
+                            project_file.write_text(json.dumps({"permissions": project}))
+                        if managed is not None:
+                            managed_file.write_text(json.dumps(managed))
+                        self.assert_allowed(f"cat {tmp}/other/b.txt", "the control: beside it")
+                        self.assert_no_opinion(f"cat {tmp}/other/a.txt", where)
+                        self.assert_no_opinion(f"grep -r x {tmp}/other", f"it reads a.txt: {where}")
+                    finally:
+                        project_file.unlink(missing_ok=True)
+                        managed_file.unlink(missing_ok=True)
+            command = f"cat {tmp}/other/a.txt"
+            user_file = root / "home" / ".claude" / "settings.json"
+            with users_rules(root, {"allow": [grant]}):
+                self.assert_allowed(command, "the control: no rule withholds")
+                for file, content, why in (
+                    (managed_file, '{"allowManagedPermissionRulesOnly": true}', "managed only"),
+                    (managed_file, "{", "the managed file is no JSON"),
+                ):
+                    with self.subTest(why=why):
+                        try:
+                            file.write_text(content)
+                            self.assert_no_opinion(command, why)
+                        finally:
+                            file.unlink()
+                self.assert_allowed(command, "the control, once more")
+                user_file.write_text(json.dumps({"permissions": {"allow": [grant], "deny": "x"}}))
+                self.assert_no_opinion(command, "the user's deny list is no list")
+                user_file.write_text("{")
+                self.assert_no_opinion(command, "the user's file is no JSON")
+
+    def test_the_users_rules_where_the_session_loaded_them(self):
+        """Claude Code applies the user's file in a session that loaded the `user` setting
+        source, so the hook takes its allow rules only there, and not from a command line it
+        can't read. Nor while `SETTINGS_ENV` names the operator's rule files instead, as for
+        these tests or `tools/explain.py --no-rules`: the rules it reads are those files'. And it
+        reads the command line only where the user's file holds a rule it would take, once for
+        the sources and the rules the command line adds: on macOS, each read is a run of `ps`."""
+        with read_layout() as root:
+            command = f"cat {root}/tmp/other/a.txt"
+            grant = read_rule(root / "tmp" / "other", "/**")
+            for permissions, granted in (
+                ({"allow": [grant]}, True),
+                ({}, False),
+                ({"allow": ["Bash(ls *)", "Read(./**)", "WebFetch(domain:x.org)"]}, False),
+            ):
+                argv = unittest.mock.Mock(return_value=["claude"])
+                with (
+                    self.subTest(permissions=permissions),
+                    users_rules(root, permissions),
+                    unittest.mock.patch.object(hook, "_SETTING_SOURCES", None),
+                    unittest.mock.patch.object(hook, "_UNSEEN_RULES", None),
+                    unittest.mock.patch.object(hook, "_claude_code_argv", argv),
+                ):
+                    self.assertEqual(granted, hook.is_read_only(command))
+                    self.assertEqual(int(granted), argv.call_count, "reads of the command line")
+            with users_rules(root, {"allow": [grant]}):
+                self.assert_allowed(command, "the control: every source")
+                for sources in ({"project", "local"}, {"local"}, set()):
+                    with (
+                        self.subTest(sources=sources),
+                        unittest.mock.patch.object(hook, "_SETTING_SOURCES", frozenset(sources)),
+                    ):
+                        self.assert_no_opinion(command, "the session didn't load the user's")
+                with unittest.mock.patch.object(hook, "_SETTING_SOURCES", frozenset({"user"})):
+                    self.assert_allowed(command, "the control: --setting-sources user")
+                for argv, approved in (
+                    (["claude"], True),
+                    (["claude", "--setting-sources", "project"], False),
+                    (None, False),
+                ):
+                    with (
+                        self.subTest(argv=argv),
+                        unittest.mock.patch.object(hook, "_SETTING_SOURCES", None),
+                        unittest.mock.patch.object(hook, "_claude_code_argv", return_value=argv),
+                    ):
+                        (self.assert_allowed if approved else self.assert_no_opinion)(command)
+                # A file `--settings` could name, which holds no rule
+                empty = root / "empty.json"
+                empty.write_text(json.dumps({"permissions": {}}))
+                for value in ("", str(empty)):
+                    with (
+                        self.subTest(value=value),
+                        unittest.mock.patch.dict(os.environ, {hook.SETTINGS_ENV: value}),
+                    ):
+                        self.assert_no_opinion(command, "SETTINGS_ENV names the rule files")
+
     def test_a_rule_written_through_a_link(self):
         """The directory a rule names and its real path are one directory, as `/tmp` and
         `/private/tmp` are on macOS. A link inside it that leads out is not covered, as Claude
@@ -5488,42 +5692,53 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
 
     def test_a_rule_over_one_file(self):
         """A rule that names a path with no `/**` covers that file alone: not the files beside
-        it, not the directory, and not a path that is a directory or a link."""
-        with read_layout() as root:
-            other = root / "tmp" / "other"
-            (other / "l").symlink_to(other / "a.txt")
-            (other / "a.txt ").write_text("x\n")
-            with operator_rules(allow=[read_rule(other / "a.txt")]):
-                self.assert_allowed(f"cat {other}/a.txt")
-                self.assert_allowed(f"head -n 1 {other}/a.txt")
-                for command in (
-                    f"cat {other}/b.txt",
-                    f"ls {other}",
-                    f"grep -r x {other}",
-                    f"git -C {other}/repo log -1",
+        it, not the directory, and not a path that is a directory or a link. In the project's
+        settings or the user's."""
+        for where in READ_RULE_FILES:
+            with self.subTest(where=where), read_layout() as root:
+                other = root / "tmp" / "other"
+                (other / "l").symlink_to(other / "a.txt")
+                (other / "a.txt ").write_text("x\n")
+                with read_rules_in(where, root, allow=[read_rule(other / "a.txt")]):
+                    self.assert_allowed(f"cat {other}/a.txt")
+                    self.assert_allowed(f"head -n 1 {other}/a.txt")
+                    for command in (
+                        f"cat {other}/b.txt",
+                        f"ls {other}",
+                        f"grep -r x {other}",
+                        f"git -C {other}/repo log -1",
+                    ):
+                        with self.subTest(command=command):
+                            self.assert_no_opinion(command, "not the file the rule names")
+                for rule, command in (
+                    (read_rule(other), f"grep -r x {other}"),
+                    (read_rule(other), f"cat {other}/a.txt"),
+                    (read_rule(other / "l"), f"cat {other}/l"),
+                    # Claude Code may trim the space, and grant the `a.txt` beside it
+                    (read_rule(other / "a.txt "), f"cat '{other}/a.txt '"),
                 ):
-                    with self.subTest(command=command):
-                        self.assert_no_opinion(command, "not the file the rule names")
-            for rule, command in (
-                (read_rule(other), f"grep -r x {other}"),
-                (read_rule(other), f"cat {other}/a.txt"),
-                (read_rule(other / "l"), f"cat {other}/l"),
-                # Claude Code may trim the space, and grant the `a.txt` beside it
-                (read_rule(other / "a.txt "), f"cat '{other}/a.txt '"),
-            ):
-                with self.subTest(rule=rule, command=command), operator_rules(allow=[rule]):
-                    self.assert_no_opinion(command, "a directory, a link, or a space at its end")
+                    with (
+                        self.subTest(rule=rule, command=command),
+                        read_rules_in(where, root, allow=[rule]),
+                    ):
+                        self.assert_no_opinion(command, "a directory, a link, or a trailing space")
 
     def test_a_rule_this_reads_as_no_grant(self):
         """Any other wildcard is left to Claude Code, a path relative to the project or the
         working directory is in scope already, and a path that isn't normal or is spelled with
         whitespace at an end, a control character, a backslash, a bracket or a brace names
         nothing here. So does a bare `Read`, a rule for another tool, and one that reaches the
-        whole disk or the home directory."""
+        whole disk or the home directory. In the project's settings or the user's."""
+        for where in READ_RULE_FILES:
+            with self.subTest(where=where):
+                self.assert_no_grant_from(where)
+
+    def assert_no_grant_from(self, where: str) -> None:
+        """`test_a_rule_this_reads_as_no_grant`, for a rule in the file `where` names."""
         with read_layout() as root:
             tmp = root / "tmp"
             command = f"cat {tmp}/other/a.txt"
-            with operator_rules(allow=[read_rule(tmp / "other", "/**")]):
+            with read_rules_in(where, root, allow=[read_rule(tmp / "other", "/**")]):
                 self.assert_allowed(command, "the control: the rule as it should be")
             for rule in (
                 read_rule(tmp / "other", "/*"),
@@ -5541,7 +5756,7 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                 read_rule(tmp, "/other\t/**"),
                 read_rule(tmp, "/other/** "),
                 f"Read( /{tmp}/other/**)",
-                f"Read({tmp}/other/**)",  # one slash: from the project's root
+                f"Read({tmp}/other/**)",  # one slash: from the project's root, or the config dir
                 f"Read(~/{tmp}/other/**)",  # `~/` and then an absolute path
                 "Read(other/**)",
                 "Read(./other/**)",
@@ -5553,7 +5768,7 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                 f"Edit(/{tmp}/other/**)",
                 f"read(/{tmp}/other/**)",
             ):
-                with self.subTest(rule=rule), operator_rules(allow=[rule]):
+                with self.subTest(rule=rule), read_rules_in(where, root, allow=[rule]):
                     self.assert_no_opinion(command, "the rule grants nothing here")
 
     def test_a_deny_or_ask_rule_withholds_what_it_matches(self):
@@ -5770,7 +5985,14 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
         """Each rule as an `additionalDirectories` entry is read: none over the home directory,
         `/proc`, a credential store or the directory holding one. Layer B refuses a word naming
         a store, but not a word naming its parent, so `grep -r token ~/.config` is refused only
-        because `Read(~/.config/**)` grants nothing. The control shows the rules are read."""
+        because `Read(~/.config/**)` grants nothing. The control shows the rules are read. In the
+        project's settings or the user's: `Read(~/.claude/**)` holds `.claude/.credentials.json`."""
+        for where in READ_RULE_FILES:
+            with self.subTest(where=where):
+                self.assert_no_store_from(where)
+
+    def assert_no_store_from(self, where: str) -> None:
+        """`test_no_rule_reaches_a_credential_store`, for rules in the file `where` names."""
         with read_layout() as root:
             home = root / "home"
             tops = sorted({entry.split("/")[0] for entry in hook.CREDENTIAL_HOME_PATHS})
@@ -5784,7 +6006,7 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                 + [read_rule(home, "/**"), "Read(//proc/**)", "Read(//proc/self/status)"]
                 + ["Read(//etc/**)", "Read(~/.config/app/**)"]
             )
-            with operator_rules(allow=rules):
+            with read_rules_in(where, root, allow=rules):
                 self.assert_allowed("cat ~/.config/app/settings.toml", "a rule over no store")
                 for top in tops:
                     with self.subTest(top=top):
@@ -5800,6 +6022,60 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                 ):
                     with self.subTest(command=command):
                         self.assert_refused(command, "no rule reaches it")
+
+    def test_no_rule_reaches_the_credentials_in_claude_codes_config_dir(self):
+        """Where `CLAUDE_CONFIG_DIR` names a directory, Claude Code keeps `.credentials.json` and
+        `.claude.json` there rather than in `~/.claude` and the home directory. So a rule or an
+        `additionalDirectories` entry over that directory is dropped, as one over `~/.claude` is,
+        and a word that names either file is refused outright. The controls: a rule below it that
+        holds neither, and the same rules with the variable unset. In the project's settings or
+        the user's, which is then in that directory too."""
+        for where in READ_RULE_FILES:
+            with self.subTest(where=where):
+                self.assert_no_config_dir_store_from(where)
+
+    def assert_no_config_dir_store_from(self, where: str) -> None:
+        """`test_no_rule_reaches_the_credentials_in_claude_codes_config_dir`, for rules in the
+        file `where` names."""
+        secrets = (".credentials.json", ".claude.json")
+        with read_layout() as root:
+            config = root / "home" / ".cw"
+            (config / "plugins").mkdir(parents=True)
+            (config / "plugins" / "x.json").write_text("{}\n")
+            for name in secrets:
+                (config / name).write_text("{}\n")
+            below = "Read(~/.cw/plugins/**)"
+            rules = ["Read(~/.cw/**)", *[f"Read(~/.cw/{name})" for name in secrets]]
+            with read_rules_in(where, root, allow=rules):
+                self.assert_allowed("grep -r token ~/.cw", "the control: no config dir is set")
+            setups = [read_rules_in(where, root, allow=[*rules, below], config_dir=config)]
+            if where == "project":
+                setups.append(operator_rules(allow=[below], additional_directories=[str(config)]))
+            with unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: str(config)}):
+                for index, setup in enumerate(setups):
+                    with self.subTest(setup=index), setup:
+                        self.assert_allowed("cat ~/.cw/plugins/x.json", "the control: no store")
+                        self.assert_refused("grep -r token ~/.cw", "it holds the credentials")
+                        self.assert_refused("ls ~/.cw", "the rule over it grants nothing")
+                        for name in secrets:
+                            self.assert_refused_outright(f"cat ~/.cw/{name}", "a credential store")
+
+    def test_a_config_dir_named_from_the_project(self):
+        """A relative `CLAUDE_CONFIG_DIR` is read from the project, where Claude Code started;
+        an empty one is unset, as `~/.claude` is then the config dir."""
+        command = "cat cfg/.credentials.json"
+        self.assert_allowed(command, "the control: no config dir is set")
+        for value, refused in (("cfg", True), ("./cfg/", True), ("", False)):
+            with (
+                self.subTest(value=value),
+                unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: value}),
+            ):
+                if refused:
+                    self.assert_refused_outright(command, "Claude Code's credentials")
+                else:
+                    self.assert_allowed(command, "an empty CLAUDE_CONFIG_DIR is unset")
+        with unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: "cfg"}):
+            self.assert_allowed("cat cfg/settings.json", "the control: no store")
 
     def test_a_pattern_of_many_stars_costs_little(self):
         """A pattern is matched by a scan, not a regular expression, which would backtrack
@@ -10879,6 +11155,26 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
             json.dumps({"permissions": {"allow": [LOCAL_RULE]}})
         )
 
+    def verdict_under_a_parent(self, command: str, *flags: str, **extra: str) -> str:
+        """The hook's decision on `command`, run as `main` under a parent process whose command
+        line ends in `flags`, with `extra` in its environment; `""` for none."""
+        call = {"cwd": str(self.repository), "tool_name": "Bash"}
+        payload = json.dumps({**call, "tool_input": {"command": command}})
+        env = {**os.environ, hook.PROJECT_DIR_ENV: str(self.repository), **extra}
+        argv = [sys.executable, "-c", PARENT_PROCESS, sys.executable, str(MODULE_PATH)]
+        result = subprocess.run(
+            [*argv, *flags],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = result.stdout
+        return out and json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+
     def write_trust_records(self, *keys: Path, config_dir: Path | None = None, value=True):
         """Claude Code's global config, holding a trust record for each of `keys`."""
         projects = {str(key): {"hasTrustDialogAccepted": value} for key in keys}
@@ -10971,6 +11267,33 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
                 )
                 self.assert_allowed(read, "--setting-sources user,project")
                 self.assert_no_opinion(withheld, "a deny rule in the local file it doesn't apply")
+
+    def test_claude_codes_command_line_is_read_once(self):
+        """A trusted project's `Read()` rule needs both what the command line loads and what it
+        adds, and one read serves both: on macOS each read is a run of `ps`. Beside it, the same
+        read refuses the grant where the command line adds rules, or can't be read."""
+        (self.repository / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"allow": [f"Read(/{self.outside}/**)"]}})
+        )
+        self.write_trust_records(self.repository)
+        read = f"cat {self.outside}/f.txt"
+        for argv, granted in (
+            (["claude"], True),
+            (["claude", "--settings", "deny.json"], False),
+            (None, False),
+        ):
+            command_line = unittest.mock.Mock(return_value=argv)
+            with (
+                self.subTest(argv=argv),
+                unittest.mock.patch.object(
+                    hook, "_managed_settings_dir", return_value=str(self.tmp / "managed")
+                ),
+                unittest.mock.patch.object(hook, "_SETTING_SOURCES", None),
+                unittest.mock.patch.object(hook, "_UNSEEN_RULES", None),
+                unittest.mock.patch.object(hook, "_claude_code_argv", command_line),
+            ):
+                self.assertEqual(granted, hook.is_read_only(read))
+                self.assertEqual(1, command_line.call_count, "reads of the command line")
 
     def test_a_global_config_that_holds_no_record(self):
         """An internal format, read strictly: whatever is not a record of `true` is no trust."""
@@ -11131,24 +11454,9 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
         """End to end: `main` reads `--setting-sources` from its parent's command line, and
         reads nothing from a parent `CLAUDE_PID` doesn't name."""
         self.write_trust_records(self.repository)
-        env = dict(os.environ, **{hook.PROJECT_DIR_ENV: str(self.repository)})
-        call = {"cwd": str(self.repository), "tool_name": "Bash"}
-        payload = json.dumps({**call, "tool_input": {"command": LOCAL_RULED}})
 
         def verdict(*flags, **extra):
-            argv = [sys.executable, "-c", PARENT_PROCESS, sys.executable, str(MODULE_PATH)]
-            result = subprocess.run(
-                [*argv, *flags],
-                input=payload,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                env={**env, **extra},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            out = result.stdout
-            return out and json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+            return self.verdict_under_a_parent(LOCAL_RULED, *flags, **extra)
 
         self.assertEqual("allow", verdict(), "the control: every source")
         self.assertEqual("allow", verdict("--setting-sources=user,local"))
@@ -11169,28 +11477,38 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
         (self.repository / ".claude" / "settings.json").write_text(
             json.dumps({"permissions": {"allow": [f"Read(/{self.outside}/**)"]}})
         )
-        env = dict(os.environ, **{hook.PROJECT_DIR_ENV: str(self.repository)})
-        call = {"cwd": str(self.repository), "tool_name": "Bash"}
-        payload = json.dumps({**call, "tool_input": {"command": f"cat {self.outside}/f.txt"}})
 
         def verdict(*flags, **extra):
-            argv = [sys.executable, "-c", PARENT_PROCESS, sys.executable, str(MODULE_PATH)]
-            result = subprocess.run(
-                [*argv, *flags],
-                input=payload,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                env={**env, **extra},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            out = result.stdout
-            return out and json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+            return self.verdict_under_a_parent(f"cat {self.outside}/f.txt", *flags, **extra)
 
         self.assertEqual("allow", verdict(), "the control: no rule on the command line")
         self.assertEqual("", verdict("--settings", "deny.json"))
         self.assertEqual("", verdict(f"--disallowedTools=Read(/{self.outside}/f.txt)"))
+        self.assertEqual("", verdict(**{hook.CLAUDE_PID_ENV: "1"}), "another process's")
+
+    @unittest.skipUnless(
+        sys.platform == "linux" or Path("/bin/ps").exists(), "reads the parent's command line"
+    )
+    @unittest.skipIf(
+        Path(hook._managed_settings_dir() or "").exists(), "managed settings on this machine"
+    )
+    def test_the_hook_reads_the_users_rules_where_its_parent_loads_them(self):
+        """End to end: `main` takes a `Read()` allow rule of the user's own settings file where
+        its parent's command line loads the `user` setting source, in a workspace with no trust
+        record, where the project's `additionalDirectories` entry for the same directory doesn't
+        apply."""
+        user_file = self.home / ".claude" / "settings.json"
+        user_file.parent.mkdir()
+
+        def verdict(*flags, **extra):
+            return self.verdict_under_a_parent(f"cat {self.outside}/f.txt", *flags, **extra)
+
+        user_file.write_text("{}")
+        self.assertEqual("", verdict(), "the control: no rule in the user's file")
+        user_file.write_text(json.dumps({"permissions": {"allow": [f"Read(/{self.outside}/**)"]}}))
+        self.assertEqual("allow", verdict(), "every source")
+        self.assertEqual("allow", verdict("--setting-sources=user"))
+        self.assertEqual("", verdict("--setting-sources", "project,local"))
         self.assertEqual("", verdict(**{hook.CLAUDE_PID_ENV: "1"}), "another process's")
 
 
