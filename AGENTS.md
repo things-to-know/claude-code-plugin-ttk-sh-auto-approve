@@ -44,7 +44,7 @@ insists on its own filename, symlink to this file rather than copying it.
       entry or the session's scratchpad, `grep -r` included
     - And one a project's `Read()` allow rule names, unless a `Read()` deny or ask rule matches
       it; see `Read()` below
-    - README § "Secrets inside your project" tells users what still stops it
+    - The README's section "Secrets inside your project" tells users what still stops it
   - Known gap: a link a command makes before it reads through it
     - Both layers resolve a path through the links on disk, and through each link an `ln` in
       the same command makes (`_record_planned_links`)
@@ -228,7 +228,7 @@ insists on its own filename, symlink to this file rather than copying it.
       negation only for deny and ask rules
     - From the project's settings, the user's and the managed ones, as for `curl`
     - From those grants only: not from the project, its `additionalDirectories` or the
-      scratchpad, which README § "Secrets inside your project" covers
+      scratchpad, which the README's section "Secrets inside your project" covers
     - A directory is withheld where a rule matches anything below it, read from the disk
       (`_withheld_below`)
       - Past `MAX_WALKED_ENTRIES` entries, it is withheld
@@ -310,11 +310,22 @@ warn about.
   `make help` lists them.
   - `make check` lints and tests as CI does, but with the linters installed on your machine and
     your `python3`
+  - Check each commit with what its diff can break, as at each step of a `rebase -x`
+    - A commit that only edits Markdown gets `make -s lint`: no test reads a Markdown file's content
+      - 2026-12-02: `make -s check` at each of #201's 11 `AGENTS.md` commits took about 12 minutes,
+        about a minute each, where `make -s lint` took 1.5 to 4.5 s
+    - Any other change, adding, renaming or deleting a Markdown file included, gets `make -s check`
+      - Some tests ask the hook about commands that name the repository's own `AGENTS.md`
+    - CI runs every job on each push to a branch with an open PR, so a branch of Markdown edits
+      needs the full suite at most once, at its tip
   - The lint targets read `git ls-files`, so a new file goes unchecked until it is committed:
     pass it, as in `make lint-py PY_FILES='<file>'`
   - For exactly CI's checks: `make check LINTERS_FROM_IMAGES=1`,
-    `SH_AUTO_APPROVE_REQUIRE_ZSH=1 make test-all-python-matrix` and
+    `make test-all-python-matrix SH_AUTO_APPROVE_REQUIRE_ZSH=1`,
+    `make test-coverage SH_AUTO_APPROVE_REQUIRE_ZSH=1` and
     `python3 -I ci/validate_plugin.py plugin`
+    - The variable goes after the target: the approval hook refuses an assignment before the
+      command outright, and has no opinion on an `env` prefix
   - `make` runs `ruff` and `coverage` through `uv`, which has to be on `PATH`: from `.venv`, at
     the version `uv.lock` pins
     - `pyproject.toml` lists the dev tools; after changing it, `make compile-deps` relocks
@@ -328,6 +339,8 @@ warn about.
       `uv python install 3.12` if that version is missing
   - zsh: `make test` skips `DifferentialAgainstZsh` when `zsh` isn't on `PATH`. CI installs zsh
     and sets `SH_AUTO_APPROVE_REQUIRE_ZSH=1`, which turns that skip into a failure.
+    - With zsh on `PATH` the variable changes nothing: a local `make check` runs the differential
+      without it
   - `make test-coverage` runs the tests under Coverage.py and lists, for each hook, the lines and
     branches no test runs, in the hooks the tests run as separate processes too
     - It sets no minimum, so only a failing test fails it
@@ -354,6 +367,14 @@ warn about.
     - `--help` lists the options below
   - It has no `make` target: `make` is for the repository's standard operations, such as the
     checks CI runs
+  - To count the git runs behind a verdict, run it with `GIT_TRACE=<file>`, a new file at an
+    absolute path, and count the file's `built-in: git` lines
+    - git traces nothing for a relative path, and warns only on stderr, which the hook discards
+    - git appends to the file, so a file an earlier run wrote counts that run's calls too
+    - It prompts: the hook refuses the assignment, and has no opinion on an `env` prefix
+    - Not `GIT_TRACE_SETUP`, which writes nothing for a run outside a repository
+      - On 2026-11-15 it showed none where `main` ran `git ls-remote --get-url origin` once, in a
+        project directory that is not a repository, while `GIT_TRACE` showed that run
 - A hook change ends with `tools/verdict_diff.py`, and its pull request lists every verdict that
   changed
   - Against the hook where `HEAD` left `origin/main`, as the pull request's diff compares:
@@ -373,8 +394,12 @@ warn about.
     every row below it in a collapsed `<details>`
   - Until #93 is fixed, a test that patches a hook function lists its commands as changed, and
     fails under the earlier hook
-    - On `b9ed9c5`: 7 failures in `CurlStopsAtTheListedSites`, and 3 curl verdicts, all listed
-      in #93; a run against the branch's own `HEAD` lists the same
+    - On `375cd3d` and `3e5130c`: 15 failures, 7 in `CurlStopsAtTheListedSites` and 8 in
+      `ReadsWhereAReadRuleAllows`, and 13 verdicts: 3 `curl` rows, and 10 `cat`, `grep -r` and
+      `ls` rows under a `readonly_hook_read_rules_*` directory, all listed in #93
+    - Comparing the base hook with itself lists the same, as a run against the branch's own `HEAD`
+      does: `python3 -I -B tools/verdict_diff.py --base <rev>`, in a checkout whose `plugin` and
+      `tests` match `<rev>`
 - Reproduce a gap that reaches a credential store against a fake store, never the real `~/.ssh`,
   `~/.aws` or another
   - While a link to a real store sits in a directory the hook approves reads from, such as the
@@ -460,9 +485,79 @@ other change: where a fix rewrote content that was correct, revert it and adjust
 - Add a body only when the subject isn't enough, but not too verbose.
 - A commit stands for one distinct change: a fix a review asks for goes into the commit it
   fixes, not into a commit per finding
-  - A fix to a gap older than the branch is a distinct change, with a commit of its own
+  - A fix that uses code a later commit adds goes into that later commit, whose message says
+    why: the earlier commit would fail without that code
+  - A gap older than the branch, as a review may find, goes to an issue unless the operator
+    asks for its fix in the PR
+    - That fix is a distinct change, with a commit of its own
+    - One the branch reaches by new spellings, as #142's loops reached zsh's `histchars`:
+      recommend its fix in the PR, as the PR's first commit, with the branch's commits replayed
+      onto it, not a PR of its own
+    - Issues whose fixes depend on each other each name the other, and say whether one PR fixes
+      both, as the operator decides
   - Rebasing a PR, fold a commit that only fixes a review of an earlier one, or say in the PR
     why it stays
+- Push one branch at a time, with `--force-with-lease=<branch>:<sha>`: the repository's push
+  policy rejects, whole, a push that updates more than 2 branches or tags
+  - Its GH013 rejection reads "Pushes can not update more than 2 branches or tags"
+  - The policy is a General setting, not a ruleset, so the rulesets API doesn't list it
+  - The sha is read whole from `git ls-remote`, or empty for a branch the remote doesn't have yet:
+    `--force-with-lease=<branch>:` requires that the branch not exist
+- A commit or PR that leaves part of an issue open refers to it with `Refs: #N`, a trailer in the
+  commit message, and with no closing keyword in the message or the PR body
+  - GitHub closes an issue that a closing keyword names, such as `Fixes #N`: in a commit message
+    once the commit reaches the default branch, or in the body of a PR merged into it
+  - Before keeping a `Fixes #N`, search the PR's diff for `#N`: a line that names it as where
+    something stays open means `Refs`
+  - #127, 2026-11-20: its commit and body said `Fixes #114`, while its own `AGENTS.md` named #114
+    for the question it leaves open
+
+## Writing
+
+For this file, commit messages, and issue and PR bodies and comments:
+
+- ASCII only: no emoji, and no arrow, em dash or section sign for style
+  - Check a draft with `grep -n -P '[^\x00-\x7f]' <file>`
+    - It needs GNU grep: BSD grep, as on macOS, has no `-P`, and lists nothing
+    - `perl -ne 'print "$.: $_" if /[^\x00-\x7f]/' <file>` lists the same lines with either
+- An issue or PR body, or a comment on either, opens with
+  `_Generated with [Claude Code](https://claude.com/claude-code)_`, not with a closing attribution
+  line that holds an emoji
+- One fact per bullet, its reason after a colon
+  - Evidence, a consequence or an exception goes in a nested bullet
+- Tables with aligned columns, a `|` inside a cell escaped as `\|`
+- A PR description describes the change as it stands at its head, not how it got there
+  - No section per review, and no line that maps an old commit hash to a new one: the threads
+    hold that
+  - What a review found and the PR leaves goes under its costs or what it leaves out, as the
+    gap and its issue
+
+## Reviews
+
+- Answer each review thread with a reply that names the fix in this PR, the issue that holds
+  what the PR leaves, or the reason it stays
+  - "Partly done, this PR leaves the rest" answers it only once a reply names that issue
+- A reply names the fix by its commit's subject, never by hash or number: a rewrite renames the
+  one, and a commit inserted before it shifts the other
+- A reply claims no more than the commands it ran, each named with its verdict
+- A reviewer whose re-run changes a finding's rows or its fix edits that comment, rather than
+  leaving the first version beside a reply
+  - Only a comment that same session posted, itself or through its review subagent, told by the
+    id it recorded when it posted it
+    - The account is shared, so a comment's author doesn't tell a session's own from the
+      operator's or another session's
+  - Any other comment is never edited: it gets a reply
+- Leave the thread open: whether the reply settles it is the reviewer's to judge
+- A re-review starts from the earlier round's threads: it re-runs the claim of each reply that
+  names a fix in this PR, its rows and its tests, on the head, and resolves each thread whose
+  fix holds
+  - The fixer resolves a thread on its own reply only when the operator asks: answering a review,
+    an agent is the fixer, not the reviewer
+  - A thread whose reply names an issue is resolved, when the operator asks, once that issue
+    holds the finding's rows, mechanism and fix: a row it lacks goes into the issue first, run
+    on both hooks
+- A PR merges only once every thread is answered and resolved, by the reviewer, or by an agent
+  when the operator asks
 
 ## Release
 
