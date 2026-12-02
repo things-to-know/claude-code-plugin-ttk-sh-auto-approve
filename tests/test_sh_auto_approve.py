@@ -11018,6 +11018,33 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
                 self.assert_allowed(read, "--setting-sources user,project")
                 self.assert_no_opinion(withheld, "a deny rule in the local file it doesn't apply")
 
+    def test_claude_codes_command_line_is_read_once(self):
+        """A trusted project's `Read()` rule needs both what the command line loads and what it
+        adds, and one read serves both: on macOS each read is a run of `ps`. Beside it, the same
+        read refuses the grant where the command line adds rules, or can't be read."""
+        (self.repository / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"allow": [f"Read(/{self.outside}/**)"]}})
+        )
+        self.write_trust_records(self.repository)
+        read = f"cat {self.outside}/f.txt"
+        for argv, granted in (
+            (["claude"], True),
+            (["claude", "--settings", "deny.json"], False),
+            (None, False),
+        ):
+            command_line = unittest.mock.Mock(return_value=argv)
+            with (
+                self.subTest(argv=argv),
+                unittest.mock.patch.object(
+                    hook, "_managed_settings_dir", return_value=str(self.tmp / "managed")
+                ),
+                unittest.mock.patch.object(hook, "_SETTING_SOURCES", None),
+                unittest.mock.patch.object(hook, "_UNSEEN_RULES", None),
+                unittest.mock.patch.object(hook, "_claude_code_argv", command_line),
+            ):
+                self.assertEqual(granted, hook.is_read_only(read))
+                self.assertEqual(1, command_line.call_count, "reads of the command line")
+
     def test_a_global_config_that_holds_no_record(self):
         """An internal format, read strictly: whatever is not a record of `true` is no trust."""
         config = self.home / ".claude.json"

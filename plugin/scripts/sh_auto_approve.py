@@ -465,9 +465,9 @@ _SCRATCHPAD_DIR: str | None = None
 _PLANNED_LINKS: dict[str, set[str]] = {}
 
 # The setting sources the session loaded. `main()` sets it to None, so the first call that needs
-# it reads them from Claude Code's command line (`_session_setting_sources`). In process, as
-# `tools/explain.py` runs the module, it is every source, as in a session started without
-# `--setting-sources`.
+# it reads them from Claude Code's command line, once for this and `_UNSEEN_RULES`
+# (`_read_command_line`). In process, as `tools/explain.py` runs the module, it is every source,
+# as in a session started without `--setting-sources`.
 _SETTING_SOURCES: frozenset[str] | None = SETTING_SOURCES
 
 # Variable assignment matching
@@ -5656,11 +5656,24 @@ def _session_setting_sources() -> frozenset[str]:
 
     None at all where the command line cannot be read: what it would have said is unknown.
     """
-    global _SETTING_SOURCES  # noqa: PLW0603 - one process per call
     if _SETTING_SOURCES is None:
-        argv = _claude_code_argv()
+        _read_command_line()
+    return _SETTING_SOURCES or frozenset()  # set by now; an unset one loaded none
+
+
+def _read_command_line() -> None:
+    """Set `_SETTING_SOURCES` and `_UNSEEN_RULES` where unset, from Claude Code's command line.
+
+    One read (`_claude_code_argv`) serves both: on macOS a read is a run of ``ps``, and a trusted
+    project's `Read()` rule needs both. Where the command line can't be read, no source is
+    loaded, and it may carry any rule.
+    """
+    global _SETTING_SOURCES, _UNSEEN_RULES  # noqa: PLW0603 - one process per call
+    argv = _claude_code_argv()
+    if _SETTING_SOURCES is None:
         _SETTING_SOURCES = frozenset() if argv is None else _setting_sources(argv)
-    return _SETTING_SOURCES
+    if _UNSEEN_RULES is None:
+        _UNSEEN_RULES = argv is None or _carries_unseen_rules(argv)
 
 
 def _setting_sources(argv: list[str]) -> frozenset[str]:
@@ -5920,8 +5933,9 @@ READ_PATTERN_SPECIAL = re.compile(r"[*?\[\\{]")
 UNSEEN_RULE_FLAGS = ("--settings", "--disallowedTools", "--disallowed-tools")
 
 # Whether the session's command line carries `UNSEEN_RULE_FLAGS`. `main()` sets it to None, so the
-# first call that needs it reads Claude Code's command line (`_session_has_unseen_rules`). In
-# process, as `tools/explain.py` runs the module, it is false, as in a session started without them.
+# first call that needs it reads Claude Code's command line, once for this and `_SETTING_SOURCES`
+# (`_read_command_line`). In process, as `tools/explain.py` runs the module, it is false, as in a
+# session started without them.
 _UNSEEN_RULES: bool | None = False
 
 # The `Read()` grants of the command being classified, read from the settings the first time a
@@ -6239,14 +6253,12 @@ def _read_rule_grants(settings: tuple[list[dict], bool] | None = None) -> _ReadG
 def _session_has_unseen_rules() -> bool:
     """Whether the session's command line carries rules this module doesn't read.
 
-    Read once, from Claude Code's command line, as `_session_setting_sources` reads it. One that
-    can't be read may carry any.
+    Read once, from Claude Code's command line, with the sources `_session_setting_sources`
+    reads (`_read_command_line`). One that can't be read may carry any.
     """
-    global _UNSEEN_RULES  # noqa: PLW0603 - one process per call
     if _UNSEEN_RULES is None:
-        argv = _claude_code_argv()
-        _UNSEEN_RULES = argv is None or _carries_unseen_rules(argv)
-    return _UNSEEN_RULES
+        _read_command_line()
+    return _UNSEEN_RULES is not False  # set by now; an unset one may carry any
 
 
 def _carries_unseen_rules(argv: list[str]) -> bool:
@@ -9698,7 +9710,7 @@ def main() -> int:
         # The session's, set once: there is one process per call
         global _SESSION_CWD, _SCRATCHPAD_DIR, REPO_ROOT  # noqa: PLW0603
         global _SETTING_SOURCES, _UNSEEN_RULES  # noqa: PLW0603
-        # Read from Claude Code's command line when a project file needs them
+        # Read from Claude Code's command line, once, when a settings file needs them
         _SETTING_SOURCES = _UNSEEN_RULES = None
         cwd = payload.get("cwd")
         _SESSION_CWD = os.path.realpath(cwd) if isinstance(cwd, str) and cwd else None
