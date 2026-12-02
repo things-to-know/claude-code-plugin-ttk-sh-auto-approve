@@ -7848,7 +7848,6 @@ READER_SPECS = {
             "-C",
             "--after-context",
             "--before-context",
-            "--context",
             "--include",
             "--exclude",
             "--exclude-dir",
@@ -7859,9 +7858,10 @@ READER_SPECS = {
             "--directories",
             "--binary-files",
         },
-        # GNU grep takes the next word for `--group-separator`, but the ugrep that Claude Code's
-        # `grep` function runs takes its value only after `=`, so the word after it may be a file
-        "attached_values": {"--color", "--colour", "--group-separator"},
+        # GNU grep takes the next word for `--context` and `--group-separator`, but macOS's grep
+        # takes a `--context` value only after `=`, and the ugrep that Claude Code's `grep`
+        # function runs a `--group-separator` one, so the word after either may be a file
+        "attached_values": {"--color", "--colour", "--context", "--group-separator"},
         "files": {"-f", "--file", "--exclude-from"},
     },
     "sed": {

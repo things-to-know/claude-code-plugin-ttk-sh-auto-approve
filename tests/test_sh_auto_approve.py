@@ -4873,12 +4873,15 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
 
     def test_a_value_that_must_be_attached(self):
         """`--color`, `--unified`, `od -w` and `date -I` take a value only after `=` or
-        attached, and `jq --seq` takes none, so the word after one is a file. So does
+        attached, and `jq --seq` takes none, so the word after one is a file. So do grep's
+        `--context` in macOS's grep (`optional_argument` in Apple's text_cmds `grep/grep.c`) and
         `--group-separator` in ugrep 7.8.4, which Claude Code's `grep` function runs: GNU grep
-        takes the next word for it, which only moves a file to the pattern's place."""
+        takes the next word for both, which only moves a file to the pattern's place."""
         for spelling in (
             "grep --color x {}",
+            "grep --context x {}",
             "grep --group-separator x {}",
+            "grep --cont x {}",
             "ls --color {}",
             "diff --unified {} AGENTS.md",
             "diff --context {} AGENTS.md",
@@ -4891,7 +4894,9 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 self.assert_refused(spelling.format("/etc/os-release"), "reads /etc/os-release")
                 self.assert_allowed(spelling.format("docs/a.md"), "a file in the project")
         self.assert_allowed("grep --color=auto x AGENTS.md", "an attached value is not a file")
+        self.assert_allowed("grep --context=2 x AGENTS.md", "an attached value is not a file")
         self.assert_allowed("grep --group-separator=-- x AGENTS.md", "the same")
+        self.assert_allowed("grep --context 2 x AGENTS.md", "GNU grep's form, read as files")
         self.assert_allowed("od -w16 AGENTS.md", "an attached value is not a file")
 
     def test_a_list_of_files_is_not_read(self):
