@@ -32,7 +32,8 @@ A [Claude Code](https://code.claude.com/docs) plugin with 2 hooks:
 > as [`Read()` rules](#read-rules) below says.
 >
 > The hook refuses a command that names a credential store under your home directory, such as
-> `~/.aws` or `~/.ssh`, but refusing only leaves the call to Claude Code. Claude Code runs a
+> `~/.aws` or `~/.ssh`, or Claude Code's own credentials in the directory `CLAUDE_CONFIG_DIR`
+> names, but refusing only leaves the call to Claude Code. Claude Code runs a
 > built-in set of read-only commands, `cat` and `grep` among them, without a permission prompt in
 > every mode, except as `permissions.blockReadsOutsideWorkingDirectories` changes for paths
 > outside your working directories. So it runs `cat .env` unprompted with or without the hook.

@@ -431,6 +431,11 @@ CREDENTIAL_HOME_PATHS = (
 # Absolute. `/root` is another user's home; the rest hold system credentials.
 CREDENTIAL_SYSTEM_PATHS = ("/etc/shadow", "/etc/gshadow", "/etc/sudoers", "/root")
 
+# Claude Code's own credentials, in the directory `CLAUDE_CONFIG_DIR` (`CONFIG_DIR_ENV`) names:
+# where it names one, Claude Code keeps them there rather than where `CREDENTIAL_HOME_PATHS`
+# names them, in `~/.claude` and the home directory (`_config_dir_secrets`)
+CONFIG_DIR_SECRETS = (".credentials.json", ".claude.json")
+
 # A process's environment and memory, or one of its threads'. `/proc/self/environ` is the hook's
 # own environment, which is where the session's tokens live.
 PROCESS_SECRETS = re.compile(
@@ -6419,7 +6424,23 @@ def _home() -> str:
 def _credential_roots() -> list[str]:
     home = _home()
     roots = [os.path.join(home, relative) for relative in CREDENTIAL_HOME_PATHS]
-    return roots + list(CREDENTIAL_SYSTEM_PATHS)
+    return roots + _config_dir_secrets() + list(CREDENTIAL_SYSTEM_PATHS)
+
+
+def _config_dir_secrets() -> list[str]:
+    """Claude Code's own credentials in the directory `CONFIG_DIR_ENV` names, where it names one.
+
+    Claude Code 2.1.334 keeps ``.credentials.json`` and ``.claude.json`` there, and in
+    ``~/.claude`` and the home directory only where the variable is unset. Each is named as the
+    variable spells it and as it resolves. A relative one is read from the project, the directory
+    Claude Code started in; an empty one is unset, as `_config_dir` reads it.
+    """
+    config = os.environ.get(CONFIG_DIR_ENV)
+    if not config:
+        return []
+    directory = os.path.normpath(os.path.join(str(REPO_ROOT), config))  # absolute stays as it is
+    spellings = dict.fromkeys([directory, os.path.realpath(directory)])
+    return [os.path.join(spelling, name) for spelling in spellings for name in CONFIG_DIR_SECRETS]
 
 
 def _is_under(path: str, root: str) -> bool:

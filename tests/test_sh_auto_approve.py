@@ -5801,6 +5801,52 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                     with self.subTest(command=command):
                         self.assert_refused(command, "no rule reaches it")
 
+    def test_no_rule_reaches_the_credentials_in_claude_codes_config_dir(self):
+        """Where `CLAUDE_CONFIG_DIR` names a directory, Claude Code keeps `.credentials.json` and
+        `.claude.json` there rather than in `~/.claude` and the home directory. So a rule or an
+        `additionalDirectories` entry over that directory is dropped, as one over `~/.claude` is,
+        and a word that names either file is refused outright. The controls: a rule below it that
+        holds neither, and the same rules with the variable unset."""
+        secrets = (".credentials.json", ".claude.json")
+        with read_layout() as root:
+            config = root / "home" / ".cw"
+            (config / "plugins").mkdir(parents=True)
+            (config / "plugins" / "x.json").write_text("{}\n")
+            for name in secrets:
+                (config / name).write_text("{}\n")
+            below = "Read(~/.cw/plugins/**)"
+            rules = ["Read(~/.cw/**)", *[f"Read(~/.cw/{name})" for name in secrets]]
+            with operator_rules(allow=rules):
+                self.assert_allowed("grep -r token ~/.cw", "the control: no config dir is set")
+            with unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: str(config)}):
+                for setup in (
+                    {"allow": [*rules, below]},
+                    {"allow": [below], "additional_directories": [str(config)]},
+                ):
+                    with self.subTest(setup=setup), operator_rules(**setup):
+                        self.assert_allowed("cat ~/.cw/plugins/x.json", "the control: no store")
+                        self.assert_refused("grep -r token ~/.cw", "it holds the credentials")
+                        self.assert_refused("ls ~/.cw", "the rule over it grants nothing")
+                        for name in secrets:
+                            self.assert_refused_outright(f"cat ~/.cw/{name}", "a credential store")
+
+    def test_a_config_dir_named_from_the_project(self):
+        """A relative `CLAUDE_CONFIG_DIR` is read from the project, where Claude Code started;
+        an empty one is unset, as `~/.claude` is then the config dir."""
+        command = "cat cfg/.credentials.json"
+        self.assert_allowed(command, "the control: no config dir is set")
+        for value, refused in (("cfg", True), ("./cfg/", True), ("", False)):
+            with (
+                self.subTest(value=value),
+                unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: value}),
+            ):
+                if refused:
+                    self.assert_refused_outright(command, "Claude Code's credentials")
+                else:
+                    self.assert_allowed(command, "an empty CLAUDE_CONFIG_DIR is unset")
+        with unittest.mock.patch.dict(os.environ, {hook.CONFIG_DIR_ENV: "cfg"}):
+            self.assert_allowed("cat cfg/settings.json", "the control: no store")
+
     def test_a_pattern_of_many_stars_costs_little(self):
         """A pattern is matched by a scan, not a regular expression, which would backtrack
         through every way its stars can split a long name before it gave up."""
