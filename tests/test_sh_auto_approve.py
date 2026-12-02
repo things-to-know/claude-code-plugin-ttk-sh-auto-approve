@@ -2264,7 +2264,8 @@ class MatchesTheHostsOwnCaution(Verdicts, unittest.TestCase):
         """`-C` takes the next word as its directory, and a glob there that matches two
         entries is two words: beside `c/` and `clean`, `git -C c* status -fdx :/` is
         `git -C c clean status -fdx :/`, and git runs `clean`. Quoted, it is the directory it
-        spells."""
+        spells. Refused outright: the path check gives each no opinion too, so without the glob
+        check a plain refusal still held."""
         for refused, control in (
             ("git -C c* status -fdx :/", "git -C c status -fdx :/"),
             ("git -C c* log -1", "git -C 'c*' log -1"),
@@ -2274,7 +2275,7 @@ class MatchesTheHostsOwnCaution(Verdicts, unittest.TestCase):
         ):
             with self.subTest(command=refused):
                 self.assert_allowed(control, "the control")
-                self.assert_refused(refused, "beside c/ and clean, git runs clean")
+                self.assert_refused_outright(refused, "beside c/ and clean, git runs clean")
 
     def test_file_with_path_opening_flags(self):
         self.assert_refused("file -m /tmp/magic a.md", "opens /tmp/magic")
