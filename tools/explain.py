@@ -28,14 +28,17 @@ A verdict depends on where the session stands, so the context is passed in, neve
   verdicts, and a warning on stderr
 - ``--settings``: the settings files to read the allow and deny rules,
   ``additionalDirectories``, the ``Read()`` rules that widen the read scope and the ``WebFetch``
-  rules that list the sites for ``curl`` from, instead of the project's own; ``--no-rules`` reads
-  none. The ``Read()`` and ``WebFetch`` deny and ask rules of the user's and the managed
-  settings, which withhold a read or a site, are read either way
+  rules that list the sites for ``curl`` from, instead of the project's own and the ``Read()``
+  allow rules of the user's; ``--no-rules`` reads none. Without either, the hook reads the
+  user's ``Read()`` allow rules from this machine's user settings, as in a session. The
+  ``Read()`` and ``WebFetch`` deny and ask rules of the user's and the managed settings, which
+  withhold a read or a site, are read either way
 - ``--setting-sources``: the setting sources the session loaded, as Claude Code's flag of that
   name lists them; by default every one, as in a session started without it. The hook takes
   the allow rules and ``additionalDirectories`` of the project's own files only from the
   sources the session loaded, and only in a workspace Claude Code has a trust record for,
-  which it reads from this machine's Claude Code config
+  which it reads from this machine's Claude Code config; and the ``Read()`` allow rules of the
+  user's file only where the session loaded ``user``
 - ``--hook``: the hook to ask, e.g. the installed copy under ``~/.claude/plugins/cache/``,
   whose decisions are the ones the operator saw. It defaults to this repository's working copy
 

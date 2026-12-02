@@ -42,8 +42,8 @@ insists on its own filename, symlink to this file rather than copying it.
   - Known gap: a read-only command can still print a secret
     - The hook approves reading a `.env` file inside the project, an `additionalDirectories`
       entry or the session's scratchpad, `grep -r` included
-    - And one a project's `Read()` allow rule names, unless a `Read()` deny or ask rule matches
-      it; see `Read()` below
+    - And one a `Read()` allow rule of the project or the user names, unless a `Read()` deny or
+      ask rule matches it; see `Read()` below
     - The README's section "Secrets inside your project" tells users what still stops it
   - Known gap: a link a command makes before it reads through it
     - Both layers resolve a path through the links on disk, and through each link an `ln` in
@@ -199,13 +199,23 @@ insists on its own filename, symlink to this file rather than copying it.
       (in its substitutions too), a process substitution, and any curlrc unless the command
       starts with `curl -q`
 - **`Read()`**
-  - The read scope takes in what the project's `Read()` allow rules name (`_read_rule_grants`)
+  - The read scope takes in what the `Read()` allow rules of the project and the user name
+    (`_read_rule_grants`)
     - `Read(//<dir>/**)` or `Read(~/<dir>/**)`: the directory, as an `additionalDirectories`
       entry, with its exclusions (`_reaches_a_secret`)
     - `Read(//<file>)` or `Read(~/<file>)`: that file alone, not a directory or a link
     - No other form: a relative one names a path in scope already, and any other wildcard is
       left to Claude Code
     - From the 2 files the Bash rules come from, only where Claude Code applies them
+    - From the user's `settings.json`, in `CLAUDE_CONFIG_DIR` or `~/.claude`, only where the
+      session loaded the `user` setting source (`_users_grants_apply`)
+      - In a workspace with no trust record too: Claude Code's warning for one says to put the
+        rules "in user or managed settings instead"
+      - Claude Code's command line, where the source is read, only where the user's file holds
+        a rule the hook takes: on macOS, reading it is a run of `ps`
+      - Not while `SH_AUTO_APPROVE_SETTINGS` names the rule files instead, as for the tests and
+        `tools/explain.py`'s `--settings` and `--no-rules`
+    - Not from the managed settings, whose allow rules the hook leaves to Claude Code
   - A grant is a read, and git runs what its repository's config names: under a grant, git is
     vouched for only where the repository's git directory and common directory are in the roots
     (`_git_config_trusted`)
@@ -245,8 +255,6 @@ insists on its own filename, symlink to this file rather than copying it.
       rules the hook doesn't read, or can't be read
   - Out of the hook's view: managed settings from the server or a macOS configuration profile,
     as for `curl`
-  - Open: the user's own `Read()` allow rules, such as `Read(~/.claude/CLAUDE.md)`, which the hook
-    leaves to Claude Code, as it does their Bash rules (#114)
 - **Widening**: a change that approves more records where it stops, as
   `TheWideningsHaveAnEdge` does for the loop and splice widenings
   - Each new approval comes with its paired refusals
@@ -439,9 +447,11 @@ warn about.
     - Except the `WebFetch` and `Read()` deny and ask rules, and the negated `Read(!...)` allow
       rules, which the hook reads from the user's and the managed settings too, to withhold a
       site or a read
-  - It takes a file's allow rules and `additionalDirectories` only where Claude Code applies the
-    file: in a workspace with a trust record in Claude Code's global config, from a setting
-    source the session loaded
+    - And the user's `Read()` allow rules, which widen the read scope; see `Read()` above
+  - It takes the allow rules and `additionalDirectories` of the project's 2 files only where
+    Claude Code applies the file: in a workspace with a trust record in Claude Code's global
+    config, from a setting source the session loaded
+    - The user's `Read()` allow rules need only the `user` setting source; see `Read()` above
     - `claude -p` and the SDK run hooks in a workspace never trusted; an interactive session asks
       for trust first
     - The hook reads `--setting-sources` from Claude Code's command line, its parent process's
@@ -450,7 +460,7 @@ warn about.
     - It explains a session started without `--settings` or `--disallowedTools`, under either of
       which the hook grants no `Read()` rule
   - `--no-rules` and `--settings <file>` replace those 2 files, `additionalDirectories` and
-    `Read()` rules included
+    `Read()` rules included, and leave out the user's `Read()` allow rules
   - `--no-rules`: whether the hook approves the rule's command without the rule
     - If it does, the rule is redundant wherever the hook runs. It stays silent below
       `MINIMUM_PYTHON`, outside Linux and macOS, and on any error, and there the rule decides

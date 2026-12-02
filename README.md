@@ -28,8 +28,8 @@ A [Claude Code](https://code.claude.com/docs) plugin with 2 hooks:
 > [!WARNING]
 > The hook approves reads anywhere inside the project, its `additionalDirectories` and the
 > session's scratchpad, and a secret kept there is a file like any other: `cat .env` and
-> `grep -r PASSWORD .` are approved. So are reads of what a project's `Read()` allow rule names,
-> as [`Read()` rules](#read-rules) below says.
+> `grep -r PASSWORD .` are approved. So are reads of what a `Read()` allow rule of the project's
+> or your user settings names, as [`Read()` rules](#read-rules) below says.
 >
 > The hook refuses a command that names a credential store under your home directory, such as
 > `~/.aws` or `~/.ssh`, or Claude Code's own credentials in the directory `CLAUDE_CONFIG_DIR`
@@ -64,8 +64,17 @@ A [Claude Code](https://code.claude.com/docs) plugin with 2 hooks:
 
 A `Read()` allow rule lets Claude Code's own file tools read a path without asking, and the hook
 approves a Bash read of the same path, such as `cat`, `grep -r` or `git -C`. It reads the rules
-from the project's `.claude/settings.json` and `.claude/settings.local.json`, and only where
-Claude Code applies them, as for `additionalDirectories` above:
+from:
+
+- the project's `.claude/settings.json` and `.claude/settings.local.json`, only where Claude Code
+  applies them, as for `additionalDirectories` above
+- your user settings, `~/.claude/settings.json`, or `settings.json` in the directory
+  `CLAUDE_CONFIG_DIR` names, in a session that loads them: any session but one started with a
+  `--setting-sources` that leaves out `user`. Claude Code applies them in a workspace you haven't
+  trusted too. The hook reads `--setting-sources` from Claude Code's command line, and takes none
+  of these rules where it can't read that
+
+For example:
 
 ```json
 {
@@ -110,7 +119,8 @@ Claude Code applies them, as for `additionalDirectories` above:
 - Nor while Claude Code runs with `--settings` or `--disallowedTools`, whose rules the hook
   doesn't read. Managed settings from the server or a macOS configuration profile are out of its
   view
-- An allow rule in your user settings lets Claude Code's file tools read the path, and not Bash
+- The hook doesn't read an allow rule of the managed settings: it leaves a Bash read of what one
+  names to Claude Code
 
 ## `curl`
 

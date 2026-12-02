@@ -149,7 +149,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECT_DIR_ENV = "CLAUDE_PROJECT_DIR"
 
 # Where the operator's own rules live, and the variable a test points somewhere else. An
-# empty value turns the second tier off, which is how the classifier is exercised alone.
+# empty value turns the second tier off, which is how the classifier is exercised alone. While
+# it is set, the user's `Read()` allow rules grant nothing either (`_read_rule_grants`).
 SETTINGS_ENV = "SH_AUTO_APPROVE_SETTINGS"
 SETTINGS_FILES = (".claude/settings.json", ".claude/settings.local.json")
 
@@ -163,6 +164,9 @@ SETTINGS_SIZE_CAP = 256 * 1024
 # each file, by the name `--setting-sources` gives it, and every source that flag names:
 SETTING_SOURCE_OF = {".claude/settings.json": "project", ".claude/settings.local.json": "local"}
 SETTING_SOURCES = frozenset({"user", "project", "local"})
+# The source of the user's own settings file, whose `Read()` allow rules Claude Code applies in
+# any workspace, trusted or not (`_users_grants_apply`)
+USER_SETTING_SOURCE = "user"
 SETTING_SOURCES_FLAG = "--setting-sources"
 
 # Claude Code's process id, which it sets for the processes it starts. This hook is one, so its
@@ -368,11 +372,11 @@ SCRATCH_DIRECTORY = re.compile(SCRATCH_COMPONENT + "+")
 #
 # Layer A is the boundary, for the readers this module knows: a file operand must resolve
 # inside the project, an `additionalDirectories` entry of the project's settings files
-# (`_read_roots`), a directory or file one of their `Read()` allow rules names and no `Read()`
-# deny or ask rule withholds (`_read_rule_grants`), or this session's scratch directory. The same
-# roots bound where `git -C` may point, and the files a git read subcommand opens
-# (`_git_file_operands`). Anything else, and anything the module cannot resolve, is not this
-# module's to approve and falls through to the operator's own rules.
+# (`_read_roots`), a directory or file one of their `Read()` allow rules, or one of the user's,
+# names and no `Read()` deny or ask rule withholds (`_read_rule_grants`), or this session's
+# scratch directory. The same roots bound where `git -C` may point, and the files a git read
+# subcommand opens (`_git_file_operands`). Anything else, and anything the module cannot
+# resolve, is not this module's to approve and falls through to the operator's own rules.
 # --------------------------------------------------------------------------------------
 
 # Relative to the home directory. Each is a directory or file whose contents are a secret or
@@ -5854,10 +5858,10 @@ def _read_roots(settings: tuple[list[dict], bool] | None = None) -> list[str]:
 
     The entries come from the same two files as the operator's rules, and only from a file
     Claude Code applies (``_settings_permissions``): a directory there is one the operator
-    already made a working directory. Claude Code also reads the user's own
-    settings file, which this module leaves alone as it does for the rules, and one added for
-    the session with ``/add-dir`` is in no file and not in the hook's payload, so this module
-    cannot see either.
+    already made a working directory. Claude Code also takes entries from the user's own
+    settings file, which this module leaves alone as it does for their Bash rules (#203), and one
+    added for the session with ``/add-dir`` is in no file and not in the hook's payload, so this
+    module cannot see either.
 
     An entry is resolved the way a ``cd`` target is: ``~`` expanded, a relative entry taken
     from the project root, then ``realpath``. A settings file that cannot be read leaves the
@@ -5871,7 +5875,8 @@ def _read_roots(settings: tuple[list[dict], bool] | None = None) -> list[str]:
       ``grep -r token ~/.config`` reads ``~/.config/gh/hosts.yml`` and names nothing Layer B
       knows
 
-    The ``Read()`` allow rules of the same files widen the scope too: `_read_rule_grants`.
+    The ``Read()`` allow rules of the same files, and of the user's, widen the scope too:
+    `_read_rule_grants`.
     """
     roots = [os.path.realpath(REPO_ROOT)]
     found, usable = settings or _settings_permissions()
@@ -5949,7 +5954,7 @@ ANY_DEPTH, ANY_NAME, NAME, AFFIXES, WILDCARD = "**", "any", "name", "affixes", "
 
 
 class _ReadGrants:
-    """What the project's ``Read()`` allow rules add to the read scope, and what holds it back.
+    """What the ``Read()`` allow rules add to the read scope, and what holds it back.
 
     ``directories`` and ``files`` are pairs of the path a rule names and its real path, as
     `_read_rule_grants` builds them. ``withheld`` is every pattern of a ``Read()`` deny or ask
@@ -6136,9 +6141,9 @@ NO_READ_GRANTS = _ReadGrants([], [], [])
 
 
 def _scope_grants(scope: _ReadScope) -> _ReadGrants:
-    """``scope``'s grants: its own, or, where it has none of its own, the project's.
+    """``scope``'s grants: its own, or, where it has none of its own, the settings'.
 
-    The project's are read once per command (`_READ_GRANTS`), and only once a path outside the
+    The settings' are read once per command (`_READ_GRANTS`), and only once a path outside the
     roots is asked about, so that a command that reads inside them reads no other settings file.
     """
     global _READ_GRANTS  # noqa: PLW0603 - per command, as `_WALKS` is
@@ -6150,12 +6155,19 @@ def _scope_grants(scope: _ReadScope) -> _ReadGrants:
 
 
 def _read_rule_grants(settings: tuple[list[dict], bool] | None = None) -> _ReadGrants:
-    """What the ``Read()`` allow rules of the project's settings files add to the read scope.
+    """What the ``Read()`` allow rules of the project's and the user's settings add to the scope.
 
-    From the same two files as ``additionalDirectories``, and only from a file Claude Code
-    applies (``_settings_permissions``): a rule there is a read the operator already granted
-    Claude Code's own file tools. Claude Code also reads the user's own settings file, which this
-    module leaves alone as it does for the Bash rules. A rule grants:
+    A rule there is a read the operator already granted Claude Code's own file tools:
+
+    - from the same two project files as ``additionalDirectories``, and only from a file Claude
+      Code applies (``_settings_permissions``)
+    - from the user's own settings file (`_outside_settings`), and only where the session loaded
+      its source (`_users_grants_apply`); not while ``SETTINGS_ENV`` names the operator's rule
+      files instead of the project's, as for a test or `tools/explain.py`'s ``--settings`` and
+      ``--no-rules``: the rules they read are then the ones those files hold
+    - not from the managed files, whose allow rules this module leaves to Claude Code
+
+    A rule grants:
 
     - ``Read(//<dir>/**)`` or ``Read(~/<dir>/**)``: the directory and everything below it, as an
       ``additionalDirectories`` entry does, and with the same exclusions (`_reaches_a_secret`)
@@ -6179,18 +6191,27 @@ def _read_rule_grants(settings: tuple[list[dict], bool] | None = None) -> _ReadG
     - while Claude Code's command line carries rules this module doesn't read, or can't be read
       (`_session_has_unseen_rules`)
 
-    The user's and the managed files (`_outside_settings`) are read only where an allow rule
-    grants something. Managed settings that are no file on disk, from the server or a macOS
-    configuration profile, are out of this module's view, as for `curl`.
+    The user's and the managed files are read once per command, and, while ``SETTINGS_ENV`` is
+    set, only where a project allow rule grants something. Managed settings that are no file on
+    disk, from the server or a macOS configuration profile, are out of this module's view, as for
+    `curl`.
     """
     found, usable = settings or _settings_permissions()
     if not usable:
         return NO_READ_GRANTS
+    allow_lists = [permissions.get("allow") for permissions in found]
+    if os.environ.get(SETTINGS_ENV) is None:
+        user, _, readable = _outside_settings_once()
+        if not readable:
+            return NO_READ_GRANTS
+        # A document whose `permissions` can't be read withholds every path, further down
+        users = [(_permissions_of(document) or {}).get("allow") for document in user]
+        if _users_grants_apply(users):
+            allow_lists += users
     bounds = _secret_bounds()
     directories: list[tuple[str, str]] = []
     files: list[tuple[str, str]] = []
-    for permissions in found:
-        rules = permissions.get("allow")
+    for rules in allow_lists:
         for rule in rules if isinstance(rules, list) else []:
             match = READ_ALLOW_RULE.fullmatch(rule) if isinstance(rule, str) else None
             if match is None:
@@ -6248,6 +6269,23 @@ def _read_rule_grants(settings: tuple[list[dict], bool] | None = None) -> _ReadG
                     return NO_READ_GRANTS
                 withheld += patterns
     return _ReadGrants(directories, files, withheld)
+
+
+def _users_grants_apply(allow_lists: list[object]) -> bool:
+    """Whether the user's settings file's ``allow`` lists, ``allow_lists``, grant reads.
+
+    Where one holds a rule `READ_ALLOW_RULE` matches, and the session loaded the user's setting
+    source (`_session_setting_sources`), which Claude Code applies in any workspace, trusted or
+    not: its warning for an untrusted one says to put the rules "in user or managed settings
+    instead". In that order: the source is read from Claude Code's command line, which on macOS
+    costs a run of ``ps``, and a file with no such rule is spared it. `_read_rule_grants` reads
+    the rules themselves.
+    """
+    return any(
+        isinstance(rules, list)
+        and any(isinstance(rule, str) and READ_ALLOW_RULE.fullmatch(rule) for rule in rules)
+        for rules in allow_lists
+    ) and (USER_SETTING_SOURCE in _session_setting_sources())
 
 
 def _session_has_unseen_rules() -> bool:
@@ -7534,7 +7572,7 @@ class _ReadScope:
         grants: _ReadGrants | None = NO_READ_GRANTS,
     ) -> None:
         self.roots = roots
-        # What `Read()` allow rules add to ``roots``, and None for the project's, which
+        # What `Read()` allow rules add to ``roots``, and None for the settings', which
         # `_scope_grants` reads only once a path outside the roots is asked about
         self.grants = grants
         # Whether the scope is git's, under which a grant vouches only for a path whose
