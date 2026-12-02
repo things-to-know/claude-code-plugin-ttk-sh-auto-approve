@@ -69,8 +69,8 @@ Hardened against:
 - Command substitution whose body or position cannot be vouched for, and every other
     spelling of it: backticks, process substitution, the Bash 5.3 ``${ ...; }`` forms
 - Dynamic linker/environment variable injection (LD_PRELOAD, PATH, BASH_ENV, etc.)
-- Program path spoofing: a non-bare executable, and a program name that is quoted,
-    escaped or expanded rather than written
+- Program path spoofing: a non-bare executable other than the system's ``grep`` and ``find``,
+    and a program name that is quoted, escaped or expanded rather than written
 - Embedded DSL exploits in ``sed``, ``awk``, ``gawk``, including ``@include`` inside the program
 - Parameter-shifting bypasses and mutating subcommands in ``git``, ``aws``, and ``gcloud``, plus the
     flags that move where a call goes or who it goes as (``--endpoint-url``, ``--git-dir``,
@@ -191,7 +191,8 @@ GIT_POINTER_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 # How long `ps` may take to print Claude Code's command line on macOS, where there is no /proc
 PARENT_COMMAND_LINE_TIMEOUT = 5.0
 
-# Base programs that only ever read. Must be invoked by bare name (no slashes).
+# Base programs that only ever read. Must be invoked by bare name (no slashes), except the system's
+# `grep` by its path (`SYSTEM_PROGRAM_PATHS`).
 READ_ONLY = {
     "basename",
     "cat",
@@ -1999,7 +2000,8 @@ def _refuse_binding(name: str) -> None:
 
 
 # The words in front of a builtin that still run it as one: `builtin read p` reads into `p`.
-# `command` is one too, which `_check_command_builtin` refuses outright.
+# `command` is one too, which `_check_command_builtin` refuses outright, except before `grep` or
+# `find` (`COMMAND_RUNS`).
 PRECOMMANDS = frozenset({"builtin", "noglob", "nocorrect"})
 
 # The builtins of bash and zsh that bind the names their operands give, as `read p`,
@@ -2681,6 +2683,65 @@ def _arg_variants(
     if math.prod(len(choice) for choice in choices) > MAX_WORD_SHAPES:
         raise NoOpinion(TOO_MANY_SHAPES)
     return [list(variant) for variant in itertools.product(*choices) if list(variant) != args]
+
+
+def _check_variants(
+    check: Callable[[list[str]], None],
+    args: list[str],
+    arg_tokens: list[str],
+    spliced: list[bool],
+    parts: list[tuple[str, str]],
+    known_values: dict[str, list[str] | None],
+) -> None:
+    """Run `check` on each argument list `_arg_variants` gives, naming the list in a refusal."""
+    for variant in _arg_variants(args, arg_tokens, spliced, parts, known_values):
+        try:
+            check(variant)
+        except NotReadOnly as error:
+            raise type(error)(
+                f"{error}, with the values this command sets: {' '.join(variant)}"
+            ) from None
+
+
+def _a_value_may_start_an_option(
+    args: list[str],
+    arg_tokens: list[str],
+    spliced: list[bool],
+    parts: list[tuple[str, str]],
+    known_values: dict[str, list[str] | None],
+) -> bool:
+    """Whether a value the command sets can start one of `args` with `-`, as `_arg_variants` reads.
+
+    A check that reads options alone, as `_check_grep` does, skips every word that isn't one, so
+    only such a value makes a list `_arg_variants` gives read differently from `args`.
+
+    Only a word's first character decides, so each value is read as its kind alone: empty, which
+    leaves the first character to what follows, starting with `-`, or anything else. A name used
+    twice in one word then gives at most 9 shapes, where its values would give their square. A word
+    with more shapes than `_word_shapes` reads even so counts, for `_arg_variants` to give no
+    opinion.
+    """
+    kinds = {
+        name: None if values is None else list(dict.fromkeys(map(_first_character_kind, values)))
+        for name, values in known_values.items()
+    }
+    for arg, token, was_spliced in zip(args, arg_tokens, spliced, strict=True):
+        if was_spliced or "$" not in arg:
+            continue
+        shapes = _word_shapes(token, parts, kinds)
+        if shapes is None:
+            return True
+        read = [s for s in shapes if UNREAD_VALUE not in s and OPERATOR_VALUE not in s]
+        if any(shape.startswith("-") for shape in read):
+            return True
+    return False
+
+
+def _first_character_kind(value: str) -> str:
+    """``value`` as `_a_value_may_start_an_option` reads it: empty, ``-``, or another character."""
+    if not value:
+        return ""
+    return "-" if value.startswith("-") else "x"
 
 
 def _value_is_literal_non_flag(
@@ -4528,6 +4589,9 @@ def _may_exist(path: str) -> bool:
 def _check_find(args: list[str]) -> None:
     """Validate find: prevent root traversal, execution, deletion, and file writing.
 
+    In Claude Code's Bash tool `find` is a function that runs the bfs embedded in Claude Code,
+    which deletes with `-rm` as with `-delete`: bfs 4.1.1's `--help` lists them together.
+
     A wildcard inside `-name '*.md'` is an argument find matches for itself and the shell
     never touches. Refusing it cost every `-name` and `-path` pattern and bought nothing, so
     only a wildcard the shell will expand is refused, in `_check_command`.
@@ -4539,8 +4603,65 @@ def _check_find(args: list[str]) -> None:
             ("-exec", "-delete", "-ok", "-fprint", "-fprintf", "-fls")
         ):
             raise NotReadOnly(f"find writing flag: {arg}")
+        if arg == "-rm":
+            raise NotReadOnly("find writing flag: -rm, which bfs reads as -delete")
         if arg == "-printf" and _exceeds_width_cap(args[index + 1 : index + 2]):
             raise NotReadOnly(f"find -printf field wider than {PRINTF_WIDTH_CAP}")
+
+
+# ugrep's options that run a program, write a file, or take options or the paths to search from
+# a file, by their long names, from ugrep 7.8.4's `--help`. In Claude Code's Bash tool `grep` is
+# a function that runs the ugrep embedded in Claude Code, and a startup file's alias can make it
+# ugrep as well. The function hands each of them to GNU grep, where it fails, except `--from` and
+# `--query`. GNU grep has none of them, and ugrep reads no abbreviation of a long option.
+UGREP_REFUSED_OPTIONS = {
+    "--config": "takes its options from a file",
+    "--filter": "runs a program on each file it searches",
+    "--filter-magic-label": "picks the files a --filter runs on",
+    "--from": "searches each path a file lists, which no word of the command names",
+    "--pager": "runs a program on its output",
+    "--query": "starts an interactive search that can run --view",
+    "--save-config": "writes a file",
+    "--view": "names the program --query runs",
+}
+
+# The names a command may run ugrep by, for `_check_grep`
+GREP_NAMES = frozenset({"grep", "egrep", "fgrep"})
+
+
+def _check_grep(args: list[str]) -> None:
+    """Refuse ugrep's options in `UGREP_REFUSED_OPTIONS`, and `-Q`, `--query` in short.
+
+    `---FILE` is `--config=FILE`. A word that the flag before it takes, as in `-e --from`, is not
+    read as an option, nor any word after `--`. A flag that takes a value only attached, such as
+    `--group-separator` in ugrep, takes no word. `_check_command` reads each list again with the
+    values the command sets in place, as written and unsplit. A word the shell builds is not read,
+    as for any program `EXPANSION_UNSAFE` leaves out, nor an operation on a value, as `${a#x}`, nor
+    a value bash splits: `PolicyStillUndecided` in the tests records that residual.
+    """
+    spec = READER_SPECS["grep"]
+    values = spec["values"] | spec["files"]
+    takes_next = False
+    for arg in args:
+        if takes_next:
+            takes_next = False
+            continue
+        if arg == "--":
+            return
+        if not arg.startswith("-") or arg == "-":
+            continue
+        if arg.startswith("---"):
+            raise NotReadOnly(f"ugrep's ---FILE, which is --config=FILE: {arg}")
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in UGREP_REFUSED_OPTIONS:
+                raise NotReadOnly(f"ugrep's {name}, which {UGREP_REFUSED_OPTIONS[name]}: {arg}")
+            takes_next = not equals and name in values
+            continue
+        letters = _short_letters(arg, values)
+        if "Q" in letters:
+            raise NotReadOnly(f"ugrep's -Q, which {UGREP_REFUSED_OPTIONS['--query']}: {arg}")
+        takes_next = len(letters) == len(arg) - 1 and f"-{letters[-1]}" in values
 
 
 def _check_jq(args: list[str]) -> None:
@@ -4763,7 +4884,8 @@ def _check_command_builtin(args: list[str]) -> None:
     """Validate the ``command`` builtin: ``command -v NAME...`` and nothing else.
 
     ``-v`` prints how each name resolves, as ``which`` does. Without it ``command`` runs its
-    operand with functions bypassed, so ``command rm -rf build/`` is ``rm``.
+    operand with functions bypassed, so ``command rm -rf build/`` is ``rm``. ``command grep`` and
+    ``command find`` never reach this: ``_check_command`` reads them as ``grep`` and ``find``.
     zsh reads ``command -v`` as ``whence``, which tells no more than zsh's own ``which``.
 
     ``-V`` is left out because it **prints a function's whole body**.
@@ -4875,6 +4997,36 @@ WRAPPERS = {
 # `timeout timeout timeout ...` parses; it just has nothing to say.
 MAX_WRAPPER_DEPTH = 4
 
+# The system's own `grep` and `find`, by the paths Linux and macOS install them at, read as the bare
+# names. In Claude Code's Bash tool `grep` and `find` are functions that run the ugrep and bfs
+# embedded in Claude Code, so a path, or `command`, is how a command reaches the system's. Any
+# other program path stays the operator's rules' to grant.
+SYSTEM_PROGRAM_PATHS = {
+    f"{directory}/{name}": name for directory in ("/usr/bin", "/bin") for name in ("grep", "find")
+}
+
+# What `command NAME ...` may run, read as `NAME ...`: `command` skips the shell's functions, and so
+# reaches the system's program as its path does
+COMMAND_RUNS = frozenset({"grep", "find"})
+
+
+def _refuse_denied_as(
+    words: list[str], parts: list[tuple[str, str]], scope: _ReadScope | None
+) -> None:
+    """Refuse the command where an operator's deny rule matches it read as ``words``.
+
+    `_classify_with` matches the deny rules against the command as written, which starts with
+    `/usr/bin/grep`, `command` or a wrapper, so `Bash(grep *)` doesn't match it. Read as the
+    bare name, as `SYSTEM_PROGRAM_PATHS` and `COMMAND_RUNS` read it, or as the command a wrapper
+    runs, it is matched as that command is: `Bash(grep *)` stops `/usr/bin/grep x f` and
+    `timeout 5 grep x f` as it stops `grep x f`.
+    """
+    _, deny = _operator_rules(scope.settings if scope is not None else None)
+    text = " ".join(_expand(word, parts) for word in words)
+    if any(pattern.match(text) for pattern in deny):
+        raise NotReadOnly(f"a deny rule matches: {text}")
+
+
 # Explicit dispatch table mapping programs to their dedicated validator functions
 PROGRAM_VALIDATORS = {
     "aws": _check_aws,
@@ -4982,6 +5134,10 @@ def _check_command(
             spliced.append(False)
 
     # Path spoofing check: program must be a bare command name (e.g. 'ls', not './ls' or '/tmp/ls')
+    # The exceptions are the system's `grep` and `find`, read as the bare names, deny rules too
+    if program in SYSTEM_PROGRAM_PATHS:
+        program = SYSTEM_PROGRAM_PATHS[program]
+        _refuse_denied_as([program, *words[1:]], parts, scope)
     if "/" in program or "\\" in program:
         raise NoOpinion(f"non-bare program path: {program}")
 
@@ -5034,6 +5190,18 @@ def _check_command(
         _check_curl(args, _rewritten_words(arg_tokens, live_globs, parts), spliced, scope)
         return
 
+    # `command grep` and `command find` run the system's program, as its path does: `command`
+    # skips the shell's functions, Claude Code's `grep` and `find` among them. What it runs is
+    # checked in its place, as a wrapper's command is, before the word checks below read the
+    # words as `command`'s, and so are the deny rules, as for a path. Every other form of
+    # `command` is `_check_command_builtin`'s.
+    if program == "command" and words[1:2] and words[1] in COMMAND_RUNS:
+        _refuse_denied_as(words[1:], parts, scope)
+        _check_command(
+            words[1:], parts, depth + 1, safe_names, splice_vars, scope, known_values, quoted_values
+        )
+        return
+
     # A wrapper's own arguments are not the command; what it runs is checked in its place.
     # The wrapper sees the pre-splice tokens, since its own argument parsing happens before
     # the inner program's; the inner `_check_command` splices again with the same vars.
@@ -5048,6 +5216,9 @@ def _check_command(
                 raise NotReadOnly(
                     f"{program} given a word the shell still builds: {_expand(word, parts)}"
                 )
+        # `_classify_with` matched the deny rules against the segment, which starts with the
+        # wrapper: the command it runs is matched too, so `Bash(grep *)` stops `timeout 5 grep`
+        _refuse_denied_as(inner, parts, scope)
         _check_command(
             inner, parts, depth + 1, safe_names, splice_vars, scope, known_values, quoted_values
         )
@@ -5129,6 +5300,16 @@ def _check_command(
                 f"{_expand(word, parts)}"
             )
 
+    # ugrep's options under each name `grep` may run ugrep by, see `_check_grep`: as written, and
+    # with the values the command sets in place, as a validator's below, since `o=from; grep
+    # --$o=- x` is `grep --from=- x`. Only where a value can start a word with `-`, the one case
+    # that changes which words `_check_grep` reads as options: the lists multiply, so a loop
+    # that uses its name twice would reach `MAX_WORD_SHAPES` at 9 values
+    if program in GREP_NAMES:
+        _check_grep(args)
+        if _a_value_may_start_an_option(args, arg_tokens, spliced, parts, known_values):
+            _check_variants(_check_grep, args, arg_tokens, spliced, parts, known_values)
+
     # Fail-closed dispatch: either a dedicated validator, a purely read-only program, or reject
     if program in PROGRAM_VALIDATORS:
         PROGRAM_VALIDATORS[program](args)
@@ -5136,13 +5317,9 @@ def _check_command(
         # a word can be another flag: `q=o; sort -${q}ut in` is `sort -out in`, and
         # `q=''; r=-o; sort ${q}${r}ut in` is too. Each list the program can get is read again.
         if program in EXPANSION_UNSAFE or program == "printf":
-            for variant in _arg_variants(args, arg_tokens, spliced, parts, known_values):
-                try:
-                    PROGRAM_VALIDATORS[program](variant)
-                except NotReadOnly as error:
-                    raise type(error)(
-                        f"{error}, with the values this command sets: {' '.join(variant)}"
-                    ) from None
+            _check_variants(
+                PROGRAM_VALIDATORS[program], args, arg_tokens, spliced, parts, known_values
+            )
         if program == "printf":
             _check_printf_unread_format(args, arg_tokens, parts, known_values)
     elif program not in READ_ONLY:
@@ -7848,7 +8025,6 @@ READER_SPECS = {
             "-C",
             "--after-context",
             "--before-context",
-            "--context",
             "--include",
             "--exclude",
             "--exclude-dir",
@@ -7858,9 +8034,11 @@ READER_SPECS = {
             "--devices",
             "--directories",
             "--binary-files",
-            "--group-separator",
         },
-        "attached_values": {"--color", "--colour"},
+        # GNU grep takes the next word for `--context` and `--group-separator`, but macOS's grep
+        # takes a `--context` value only after `=`, and the ugrep that Claude Code's `grep`
+        # function runs a `--group-separator` one, so the word after either may be a file
+        "attached_values": {"--color", "--colour", "--context", "--group-separator"},
         "files": {"-f", "--file", "--exclude-from"},
     },
     "sed": {

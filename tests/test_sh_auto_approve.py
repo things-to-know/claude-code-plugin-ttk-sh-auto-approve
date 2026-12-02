@@ -2458,6 +2458,25 @@ class ObservedCommandsStayApproved(Verdicts, unittest.TestCase):
         self.assert_allowed("echo aGkK | base64 -d", "decodes stdin to stdout")
         self.assert_allowed("base64 -w0 AGENTS.md | head -c 40", "encodes a file in scope")
 
+    def test_the_system_grep_and_find_by_path_or_through_command(self):
+        """`non-bare program path: /usr/bin/grep`, and `command other than ...` for `command grep`.
+        In Claude Code's Bash tool `grep` and `find` are functions that run the ugrep and bfs
+        embedded in Claude Code, and ugrep refuses a bounded repeat such as `.{0,200}`, which GNU
+        grep runs, so an operator's instructions may ask for the system's `grep` by its path."""
+        for command in (
+            "/usr/bin/grep -n -E 'a.{0,200}b' AGENTS.md",
+            "/bin/grep -c x AGENTS.md",
+            "command grep -rn x tests",
+            "git log -1 | /usr/bin/grep -c x",
+            "git log -1 | command grep -c x",
+            "/usr/bin/find . -maxdepth 1 -name '*.md'",
+            "/bin/find tests -name '*.py'",
+            "command find . -maxdepth 1 -name AGENTS.md",
+            'd=tests; command find "$d" -name x',
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "the bare name is approved")
+
 
 class AllowsALoopVariableBoundToLiterals(Verdicts, unittest.TestCase):
     """`for f in 'a.json' 'b.json'; do jq -r '.x' "$f"; done` and the edge of the
@@ -3159,6 +3178,47 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
         self.assert_refused("sed -n 'w /tmp/out' AGENTS.md")
         self.assert_refused("sed -n 's/a/b/w /tmp/out' AGENTS.md")
         self.assert_refused("sed -n '1e touch PWNED' AGENTS.md")
+
+    def test_the_system_grep_and_find_stop_where_the_bare_names_stop(self):
+        """`ObservedCommandsStayApproved` reads their paths and `command grep|find` as `grep` and
+        `find`, so each refusal of the bare name holds for them, and the read scope too. No other
+        path is read, nor any other form of `command`."""
+        self.assert_allowed("/usr/bin/grep -c x AGENTS.md", "the control")
+        self.assert_allowed("command find . -name AGENTS.md", "the control")
+        for refused in (
+            "/usr/bin/find . -name AGENTS.md -delete",
+            "/bin/find . -name AGENTS.md -exec touch PWNED ;",
+            "command find . -name AGENTS.md -fprint PWNED",
+            "command find . -name AGENTS.md -rm",
+            'command find . -name AGENTS.md "$(echo -delete)"',
+            "/usr/bin/grep --filter='md:touch PWNED' x AGENTS.md",
+            "command grep --save-config=PWNED x AGENTS.md",
+            'n="--from=-"; command grep "$n" x',
+            "command -p grep x AGENTS.md",
+            "command 'grep' x AGENTS.md",
+            "command -- grep x AGENTS.md",
+            "command egrep x AGENTS.md",
+        ):
+            with self.subTest(refused=refused):
+                self.assert_refused_outright(refused)
+        # A scratch home: where `HOME` is `/root`, which `CREDENTIAL_SYSTEM_PATHS` lists, as for a
+        # suite run as root, `~` names a credential store, refused outright
+        with (
+            tempfile.TemporaryDirectory(prefix="readonly_hook_home_") as home,
+            unittest.mock.patch.dict(os.environ, {"HOME": home}),
+        ):
+            for no_opinion in ("/usr/bin/grep -r PRIVATE ~", "command grep -r PRIVATE ~"):
+                with self.subTest(no_opinion=no_opinion):
+                    self.assert_no_opinion(no_opinion, "outside the read roots")
+        for no_opinion in (
+            "/usr/bin/grep x /etc/hostname",
+            "/usr/local/bin/grep x AGENTS.md",
+            "/usr/bin/egrep x AGENTS.md",
+            "./grep x AGENTS.md",
+            "/usr/bin/sort AGENTS.md",
+        ):
+            with self.subTest(no_opinion=no_opinion):
+                self.assert_no_opinion(no_opinion, "outside the read roots, or another path")
 
     def test_a_writing_flag_bundled_behind_another_short_flag(self):
         """The cost of letting sed take operands, paid up front. Before it did, `sed -ni
@@ -4801,6 +4861,45 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused(command)
 
+    def test_a_list_of_paths_grep_reads_from_a_file(self):
+        r"""ugrep's `--from` searches each path a file or stdin lists, and no word of the command
+        names them, as with `xargs grep`. Claude Code's `grep` function hands it to ugrep: on
+        2026-11-20, under Claude Code 2.1.329, `printf '%s\n' /etc/hostname | grep --from=- -H
+        -c ''` read `/etc/hostname`. GNU grep has no `--from`. ugrep takes a `--group-separator`
+        value only attached, so the word after one is an option; and a value the command sets is
+        read in place, as `--$o=-` with `o=from`."""
+        for command in (
+            "grep --from=list.txt -H x",
+            "grep --from list.txt x",
+            f"grep --from={SCRATCH}/list -H x",
+            "printf '%s\\n' /etc/hostname | grep --from=- -H x",
+            "printf '%s\\n' /etc/hostname | grep --group-separator --from=- -H x",
+            "grep --group-separator --from=list.txt -H x",
+            "printf '%s\\n' /etc/hostname | for o in --from=-; do grep $o -H x; done",
+            "o=from; printf '%s\\n' /etc/hostname | grep --$o=- -H x",
+            "for o in from; do grep --$o=list.txt -H x; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command, "reads each path the list names")
+        self.assert_allowed("grep -f list.txt x AGENTS.md", "the control: the file holds patterns")
+        self.assert_allowed("for o in fixed; do grep --$o-strings x AGENTS.md; done", "the same")
+        # Read with the values in place only where one starts a word with `-`: each list multiplies
+        # the values of every use, and these would be 81, 729 and 729, past `MAX_WORD_SHAPES`
+        for command in (
+            'for a in 1 2 3 4 5 6 7 8 9; do grep -c -e "x$a" -e "y$a" AGENTS.md; done',
+            'for a in 1 2 3 4 5 6 7 8 9; do grep -c -e "x$a" -e "y$a" -e "z$a" AGENTS.md; done',
+            'for f in a b c d e f g h i; do grep -c x "tests/$f" "plugin/$f" "docs/$f"; done',
+            'for a in 1 2 3 4 5 6 7 8 9; do grep -c "$a$a" AGENTS.md; done',
+            'for a in 1 2 3 4 5 6 7 8 9; do grep -c "x$a-$a-$a" AGENTS.md; done',
+            'a=1; for b in 1 2 3 4 5 6 7 8 9; do grep -c "$a$b$b" AGENTS.md; done',
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "no value starts an option")
+        self.assert_refused_outright(
+            "printf '%s\\n' /etc/hostname | for a in '' x; do grep \"$a$a--from=-\" -H x; done",
+            "an empty value leaves --from=- at the start of the word",
+        )
+
     def test_a_credential_reached_through_a_program_the_module_cannot_read(self):
         """Layer B's reason for running before the operator tier. With a rule file
         that allows the project's scripts, each is approved on its name alone."""
@@ -4873,9 +4972,15 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
 
     def test_a_value_that_must_be_attached(self):
         """`--color`, `--unified`, `od -w` and `date -I` take a value only after `=` or
-        attached, and `jq --seq` takes none, so the word after one is a file."""
+        attached, and `jq --seq` takes none, so the word after one is a file. So do grep's
+        `--context` in macOS's grep (`optional_argument` in Apple's text_cmds `grep/grep.c`) and
+        `--group-separator` in ugrep 7.8.4, which Claude Code's `grep` function runs: GNU grep
+        takes the next word for both, which only moves a file to the pattern's place."""
         for spelling in (
             "grep --color x {}",
+            "grep --context x {}",
+            "grep --group-separator x {}",
+            "grep --cont x {}",
             "ls --color {}",
             "diff --unified {} AGENTS.md",
             "diff --context {} AGENTS.md",
@@ -4888,6 +4993,9 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 self.assert_refused(spelling.format("/etc/os-release"), "reads /etc/os-release")
                 self.assert_allowed(spelling.format("docs/a.md"), "a file in the project")
         self.assert_allowed("grep --color=auto x AGENTS.md", "an attached value is not a file")
+        self.assert_allowed("grep --context=2 x AGENTS.md", "an attached value is not a file")
+        self.assert_allowed("grep --group-separator=-- x AGENTS.md", "the same")
+        self.assert_allowed("grep --context 2 x AGENTS.md", "GNU grep's form, read as files")
         self.assert_allowed("od -w16 AGENTS.md", "an attached value is not a file")
 
     def test_a_list_of_files_is_not_read(self):
@@ -6594,6 +6702,10 @@ class RefusesALinkARecursiveReadFollows(Verdicts, unittest.TestCase):
         ("diff -N src d1", "diff -N d1 src/lib"),
         ("find -L . -name id_rsa", "find . -name id_rsa"),
         ("find . -follow -name id_rsa", "find -L d1 -name id_rsa"),
+        ("/usr/bin/grep -R PRIVATE .", "/usr/bin/grep -r PRIVATE ."),
+        ("command grep -R PRIVATE .", "command grep -r PRIVATE ."),
+        ("/usr/bin/find -L . -name id_rsa", "/usr/bin/find . -name id_rsa"),
+        ("command find -L . -name id_rsa", "command find . -name id_rsa"),
         ("ls -RL", "ls -R"),
         ("ls -R --dereference src", "ls -RL d1"),
         ("du -L", "du"),
@@ -8336,7 +8448,8 @@ class RefusesBuiltinsThatRunAProgram(Verdicts, unittest.TestCase):
 
     def test_command_only_looks_up(self):
         """`command -v` is read; every other form runs its operand or prints a function's
-        body, and an operand the shell supplies could be either."""
+        body, and an operand the shell supplies could be either. `command grep` and `command find`
+        are read as `grep` and `find`, in `ObservedCommandsStayApproved`."""
         for command in (
             "command ls",
             "command -p ls",
@@ -8751,6 +8864,44 @@ class RefusesAllowlistedProgramsThatWrite(Verdicts, unittest.TestCase):
         self.assert_allowed("git tag -l", "listing tags only reads")
         self.assert_allowed("git worktree list", "listing worktrees only reads")
 
+    def test_the_options_ugrep_runs_a_program_or_writes_a_file_with(self):
+        """In Claude Code's Bash tool `grep` is a function that runs the ugrep embedded in Claude
+        Code, and a startup file's alias can make it ugrep too. ugrep 7.8.4's `--help` lists these.
+        The function hands each to GNU grep, where it fails, but not `-Q`, and all were approved.
+        GNU grep has none of them, so refusing them costs nothing where `grep` is GNU grep."""
+        for command in (
+            "grep --filter='md:touch PWNED' x AGENTS.md",
+            "grep --filter-magic-label=md:x --filter='md:touch PWNED' x AGENTS.md",
+            "grep --filter-magic-label=md:x x AGENTS.md",
+            "grep --pager=./x x AGENTS.md",
+            "grep --pager x AGENTS.md",
+            "grep --view=./x x AGENTS.md",
+            "grep --config=x x AGENTS.md",
+            "grep --config x AGENTS.md",
+            "grep ---x x AGENTS.md",
+            "grep --save-config x AGENTS.md",
+            "grep --save-config=PWNED x AGENTS.md",
+            "grep -n x AGENTS.md --save-config=PWNED",
+            "grep -Q -e x AGENTS.md",
+            "grep -nQ5 -e x AGENTS.md",
+            "grep --query=5 -e x AGENTS.md",
+            "grep --group-separator -Q x AGENTS.md",
+            "egrep --filter='md:touch PWNED' x AGENTS.md",
+            "git log -1 | grep --filter='*:touch PWNED' x",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command, "ugrep runs a program or writes a file")
+        for command in (
+            "grep -e --filter AGENTS.md",
+            "grep -ne --save-config AGENTS.md",
+            "grep --regexp --pager AGENTS.md",
+            "grep -eQ AGENTS.md",
+            "grep -- --config AGENTS.md",
+            "grep --no-config -c x AGENTS.md",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "the word is a pattern, or the option only reads")
+
 
 @approvals_budgeted
 class RefusesWritingFlagsBundledIntoAShortOption(Verdicts, unittest.TestCase):
@@ -8840,6 +8991,14 @@ class RefusesFindWritingPredicates(Verdicts, unittest.TestCase):
             with self.subTest(predicate=predicate):
                 command = f"find . -name AGENTS.md {predicate}"
                 self.assertFalse(hook.is_read_only(command), f"approved {command!r}")
+
+    def test_the_delete_bfs_spells_rm(self):
+        """In Claude Code's Bash tool `find` is a function that runs the bfs embedded in Claude
+        Code, whose `-rm` deletes as `-delete` does: bfs 4.1.1's `--help` lists them together.
+        GNU find stops at it as an unknown predicate. Both were approved."""
+        self.assert_refused_outright("find . -name AGENTS.md -rm", "bfs deletes AGENTS.md")
+        self.assert_refused_outright("find -rm", "bfs deletes everything below .")
+        self.assert_refused_outright("find . '-rm'", "the quotes go before bfs reads it")
 
 
 class RefusesOutputThatIsNotInert(Verdicts, unittest.TestCase):
@@ -10942,6 +11101,44 @@ class OperatorRules(Verdicts, unittest.TestCase):
             self.assert_refused("wc -l AGENTS.md", "a deny rule beats the classifier")
             self.assert_refused("cat AGENTS.md | wc -l", "in any segment")
 
+    def test_a_deny_rule_for_grep_or_find_stops_their_system_forms(self):
+        """The hook reads `/usr/bin/grep`, `command grep` and the same for `find` as the bare
+        names, so a deny rule for the bare name stops them too, though it matches neither as
+        written."""
+        with operator_rules(deny=["Bash(grep *)", "Bash(find *)"]):
+            self.assert_allowed("cat AGENTS.md", "the control: the rules name grep and find")
+            for denied in (
+                "grep -c x AGENTS.md",
+                "/usr/bin/grep -c x AGENTS.md",
+                "command grep -c x AGENTS.md",
+                "git log -1 | /bin/grep -c x",
+                "/usr/bin/find . -name AGENTS.md",
+                "command find . -name AGENTS.md",
+            ):
+                with self.subTest(denied=denied):
+                    self.assert_refused_outright(denied, "a deny rule names the bare program")
+        with operator_rules(deny=["Bash(grep -r *)"]):
+            self.assert_allowed("/usr/bin/grep -c x AGENTS.md", "the control: the rule's words")
+            self.assert_refused_outright("command grep -r x tests", "the rule's words")
+
+    def test_a_deny_rule_stops_the_command_a_wrapper_runs(self):
+        """#204: the rules are matched against the segment, which starts with the wrapper, and the
+        hook reads the command `timeout` runs in its place, so that command is matched too, at each
+        wrapper level. `time` is stripped as shell syntax before the match."""
+        with operator_rules(deny=["Bash(grep *)", "Bash(find *)", "Bash(cat AGENTS.md)"]):
+            self.assert_allowed("timeout 5 cat README.md", "the control: no rule names it")
+            for denied in (
+                "timeout 5 grep -c x AGENTS.md",
+                "timeout -s KILL 5 grep -c x AGENTS.md",
+                "timeout 5 timeout 9 grep -c x AGENTS.md",
+                "git log -1 | timeout 5 grep -c x",
+                "timeout 5 find . -name AGENTS.md",
+                "timeout 5 cat AGENTS.md",
+                "time grep -c x AGENTS.md",
+            ):
+                with self.subTest(denied=denied):
+                    self.assert_refused_outright(denied, "a deny rule names what timeout runs")
+
     def test_a_blanket_allow_rule_is_not_honored(self):
         """`Bash(*)` grants everything, and a hook that reads it silently is not how an
         operator should end up there. A blanket deny keeps its reach."""
@@ -12858,6 +13055,30 @@ class PolicyStillUndecided(Verdicts, unittest.TestCase):
         its config, which can name a program to run, as `--git-dir` would. The module reads
         the path, not the disk, so it cannot tell. `cd vendor/lib && git status` is the same."""
         self.assert_allowed("git -C vendor/lib status", "a nested repository; approved today")
+
+    def test_a_ugrep_option_a_word_the_shell_builds_spells(self):
+        """`_check_grep` reads ugrep's options as written, and with the values the command sets in
+        place. `grep` is not in `EXPANSION_UNSAFE`, so a word the shell builds, a substitution or
+        an unquoted wildcard, can still spell one, and Claude Code's `grep` function hands `--from`
+        to ugrep. Putting `grep` there would refuse a wildcard and a substitution given to it in
+        every command.
+
+        So can an operation on a value the command sets, which bash 5.2.37 and zsh 5.9 hand on as
+        `--from=-`, and an unquoted value bash splits, which zsh doesn't: the values are read as
+        written, unsplit. #172 proposes reading each trim of a value, for the credential check;
+        refusing every such operation given to `grep` would cost loops that only read, such as
+        `for f in a.txt; do grep -c "${f%.txt}" AGENTS.md; done`."""
+        self.assert_allowed('grep "$(printf %s --from=-)" x', "a substitution spells --from=-")
+        for command in (
+            'for a in x--from=-; do grep "${a#x}" -H x; done',
+            'for a in x--from=-; do grep "${a:1}" -H x; done',
+            'for a in y; do grep "${a:+--from=-}" -H x; done',
+            'for a in x-from=-; do grep "-${a#x}" -H x; done',
+            'for a in a--from=-; do grep "${a/a/}" -H x; done',
+            "for a in 'x --from=-'; do grep $a -H x; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "the shell makes --from=- of a value")
 
 
 @unittest.skip("recorded, not asserted: see the class docstring")
