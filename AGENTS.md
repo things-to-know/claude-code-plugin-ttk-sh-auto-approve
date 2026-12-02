@@ -313,7 +313,8 @@ warn about.
   - The lint targets read `git ls-files`, so a new file goes unchecked until it is committed:
     pass it, as in `make lint-py PY_FILES='<file>'`
   - For exactly CI's checks: `make check LINTERS_FROM_IMAGES=1`,
-    `make test-all-python-matrix SH_AUTO_APPROVE_REQUIRE_ZSH=1` and
+    `make test-all-python-matrix SH_AUTO_APPROVE_REQUIRE_ZSH=1`,
+    `make test-coverage SH_AUTO_APPROVE_REQUIRE_ZSH=1` and
     `python3 -I ci/validate_plugin.py plugin`
     - The variable goes after the target: the approval hook refuses an assignment before the
       command outright, and has no opinion on an `env` prefix
