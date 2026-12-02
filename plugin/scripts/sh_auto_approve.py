@@ -5016,9 +5016,10 @@ def _refuse_denied_as(
     """Refuse the command where an operator's deny rule matches it read as ``words``.
 
     `_classify_with` matches the deny rules against the command as written, which starts with
-    `/usr/bin/grep` or `command`, so `Bash(grep *)` doesn't match it. Read as the bare name, as
-    `SYSTEM_PROGRAM_PATHS` and `COMMAND_RUNS` read it, it is matched as the bare name is:
-    `Bash(grep *)` stops `/usr/bin/grep x f` as it stops `grep x f`.
+    `/usr/bin/grep`, `command` or a wrapper, so `Bash(grep *)` doesn't match it. Read as the
+    bare name, as `SYSTEM_PROGRAM_PATHS` and `COMMAND_RUNS` read it, or as the command a wrapper
+    runs, it is matched as that command is: `Bash(grep *)` stops `/usr/bin/grep x f` and
+    `timeout 5 grep x f` as it stops `grep x f`.
     """
     _, deny = _operator_rules(scope.settings if scope is not None else None)
     text = " ".join(_expand(word, parts) for word in words)
@@ -5215,6 +5216,9 @@ def _check_command(
                 raise NotReadOnly(
                     f"{program} given a word the shell still builds: {_expand(word, parts)}"
                 )
+        # `_classify_with` matched the deny rules against the segment, which starts with the
+        # wrapper: the command it runs is matched too, so `Bash(grep *)` stops `timeout 5 grep`
+        _refuse_denied_as(inner, parts, scope)
         _check_command(
             inner, parts, depth + 1, safe_names, splice_vars, scope, known_values, quoted_values
         )

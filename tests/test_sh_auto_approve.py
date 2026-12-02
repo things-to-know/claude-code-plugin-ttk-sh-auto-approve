@@ -11121,6 +11121,24 @@ class OperatorRules(Verdicts, unittest.TestCase):
             self.assert_allowed("/usr/bin/grep -c x AGENTS.md", "the control: the rule's words")
             self.assert_refused_outright("command grep -r x tests", "the rule's words")
 
+    def test_a_deny_rule_stops_the_command_a_wrapper_runs(self):
+        """#204: the rules are matched against the segment, which starts with the wrapper, and the
+        hook reads the command `timeout` runs in its place, so that command is matched too, at each
+        wrapper level. `time` is stripped as shell syntax before the match."""
+        with operator_rules(deny=["Bash(grep *)", "Bash(find *)", "Bash(cat AGENTS.md)"]):
+            self.assert_allowed("timeout 5 cat README.md", "the control: no rule names it")
+            for denied in (
+                "timeout 5 grep -c x AGENTS.md",
+                "timeout -s KILL 5 grep -c x AGENTS.md",
+                "timeout 5 timeout 9 grep -c x AGENTS.md",
+                "git log -1 | timeout 5 grep -c x",
+                "timeout 5 find . -name AGENTS.md",
+                "timeout 5 cat AGENTS.md",
+                "time grep -c x AGENTS.md",
+            ):
+                with self.subTest(denied=denied):
+                    self.assert_refused_outright(denied, "a deny rule names what timeout runs")
+
     def test_a_blanket_allow_rule_is_not_honored(self):
         """`Bash(*)` grants everything, and a hook that reads it silently is not how an
         operator should end up there. A blanket deny keeps its reach."""
