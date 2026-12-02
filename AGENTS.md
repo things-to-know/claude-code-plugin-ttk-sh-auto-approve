@@ -497,6 +497,12 @@ other change: where a fix rewrote content that was correct, revert it and adjust
       both, as the operator decides
   - Rebasing a PR, fold a commit that only fixes a review of an earlier one, or say in the PR
     why it stays
+- Push one branch at a time, with `--force-with-lease=<branch>:<sha>`: the repository's push
+  policy rejects, whole, a push that updates more than 2 branches or tags
+  - Its GH013 rejection reads "Pushes can not update more than 2 branches or tags"
+  - The policy is a General setting, not a ruleset, so the rulesets API doesn't list it
+  - The sha is read whole from `git ls-remote`, or empty for a branch the remote doesn't have yet:
+    `--force-with-lease=<branch>:` requires that the branch not exist
 - A commit or PR that leaves part of an issue open refers to it with `Refs: #N`, a trailer in the
   commit message, and with no closing keyword in the message or the PR body
   - GitHub closes an issue that a closing keyword names, such as `Fixes #N`: in a commit message
