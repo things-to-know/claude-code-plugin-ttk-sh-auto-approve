@@ -2,7 +2,8 @@
 """Run `claude plugin validate`, failing on its errors and on every warning but one.
 
 The one is the manifest's missing `version`: it is absent on purpose (see "No `version`" in
-`AGENTS.md`), so `--strict` would always fail here.
+`AGENTS.md`), so `--strict` would always fail here. A `version` that `plugin.json` sets fails too,
+though no warning reports it.
 
 The report is read as JSON (`--json`, Claude Code 2.1.259 and later), in which each error and
 warning names its field as `path`, for the manifest and for each hooks file, skill, agent or
@@ -17,9 +18,25 @@ Usage: python3 -I ci/validate_plugin.py [<plugin directory>], `plugin` by defaul
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 # The `path` of the one warning allowed, and only in the manifest's report
 ALLOWED_MANIFEST_WARNING = "version"
+
+
+def version_set(report: dict) -> list[str]:
+    """A line to print if the manifest ``report`` names sets `version`, and none otherwise.
+
+    The field overrides the catalog's sha pin (see "No `version`" in `AGENTS.md`), and once it is
+    set, `claude plugin validate` gives no warning about it, so it is read from the file. A
+    manifest with errors is left to them: its JSON may not parse.
+    """
+    manifest = report["manifest"]
+    if manifest["errors"]:
+        return []
+    if "version" not in json.loads(Path(manifest["file"]).read_text(encoding="utf-8-sig")):
+        return []
+    return [f"error: {manifest['file']}: version: set, which overrides the catalog's sha pin"]
 
 
 def findings(report: dict) -> tuple[list[str], list[str]]:
@@ -59,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"--- no JSON report from claude plugin validate, exit {result.returncode}")
         return 1
     failing, allowed = findings(report)
+    failing += version_set(report)
     for line in allowed:
         print(f"allowed {line}")
     for line in failing:

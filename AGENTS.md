@@ -296,7 +296,8 @@ release is a catalog change. A `version` field would override the pin, and a
 sha bump without a version bump would then leave users on the old copy.
 Consequence: `claude plugin validate --strict` always fails on the missing
 version, so CI runs `ci/validate_plugin.py`, which fails on every other warning, as `--json`
-reports them.
+reports them, and on a `version` that `plugin.json` sets, which `claude plugin validate` doesn't
+warn about.
 
 ## Develop
 
