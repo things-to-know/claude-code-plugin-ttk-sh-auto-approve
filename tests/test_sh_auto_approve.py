@@ -10925,6 +10925,26 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
             json.dumps({"permissions": {"allow": [LOCAL_RULE]}})
         )
 
+    def verdict_under_a_parent(self, command: str, *flags: str, **extra: str) -> str:
+        """The hook's decision on `command`, run as `main` under a parent process whose command
+        line ends in `flags`, with `extra` in its environment; `""` for none."""
+        call = {"cwd": str(self.repository), "tool_name": "Bash"}
+        payload = json.dumps({**call, "tool_input": {"command": command}})
+        env = {**os.environ, hook.PROJECT_DIR_ENV: str(self.repository), **extra}
+        argv = [sys.executable, "-c", PARENT_PROCESS, sys.executable, str(MODULE_PATH)]
+        result = subprocess.run(
+            [*argv, *flags],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        out = result.stdout
+        return out and json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+
     def write_trust_records(self, *keys: Path, config_dir: Path | None = None, value=True):
         """Claude Code's global config, holding a trust record for each of `keys`."""
         projects = {str(key): {"hasTrustDialogAccepted": value} for key in keys}
@@ -11204,24 +11224,9 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
         """End to end: `main` reads `--setting-sources` from its parent's command line, and
         reads nothing from a parent `CLAUDE_PID` doesn't name."""
         self.write_trust_records(self.repository)
-        env = dict(os.environ, **{hook.PROJECT_DIR_ENV: str(self.repository)})
-        call = {"cwd": str(self.repository), "tool_name": "Bash"}
-        payload = json.dumps({**call, "tool_input": {"command": LOCAL_RULED}})
 
         def verdict(*flags, **extra):
-            argv = [sys.executable, "-c", PARENT_PROCESS, sys.executable, str(MODULE_PATH)]
-            result = subprocess.run(
-                [*argv, *flags],
-                input=payload,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                env={**env, **extra},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            out = result.stdout
-            return out and json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+            return self.verdict_under_a_parent(LOCAL_RULED, *flags, **extra)
 
         self.assertEqual("allow", verdict(), "the control: every source")
         self.assertEqual("allow", verdict("--setting-sources=user,local"))
@@ -11242,24 +11247,9 @@ class AppliesOnlyTheProjectFilesClaudeCodeApplies(Verdicts, unittest.TestCase):
         (self.repository / ".claude" / "settings.json").write_text(
             json.dumps({"permissions": {"allow": [f"Read(/{self.outside}/**)"]}})
         )
-        env = dict(os.environ, **{hook.PROJECT_DIR_ENV: str(self.repository)})
-        call = {"cwd": str(self.repository), "tool_name": "Bash"}
-        payload = json.dumps({**call, "tool_input": {"command": f"cat {self.outside}/f.txt"}})
 
         def verdict(*flags, **extra):
-            argv = [sys.executable, "-c", PARENT_PROCESS, sys.executable, str(MODULE_PATH)]
-            result = subprocess.run(
-                [*argv, *flags],
-                input=payload,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-                env={**env, **extra},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            out = result.stdout
-            return out and json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+            return self.verdict_under_a_parent(f"cat {self.outside}/f.txt", *flags, **extra)
 
         self.assertEqual("allow", verdict(), "the control: no rule on the command line")
         self.assertEqual("", verdict("--settings", "deny.json"))
