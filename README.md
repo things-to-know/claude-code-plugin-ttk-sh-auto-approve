@@ -21,7 +21,9 @@ A [Claude Code](https://code.claude.com/docs) plugin with 2 hooks:
 >
 > So the hook checks every command against both grammars, and refuses anything only one of them
 > would expand. What it can't see is your aliases: if one turns a read-only program such as `ls`
-> or `grep` into something that writes, the hook still approves it.
+> or `grep` into something that writes, the hook still approves it. Nor does it see the
+> environment your startup file exports, such as a `RIPGREP_CONFIG_PATH`: a `--pre` in the file
+> it names makes every `rg` the hook approves run a program on each file it searches.
 
 ## Secrets inside your project
 

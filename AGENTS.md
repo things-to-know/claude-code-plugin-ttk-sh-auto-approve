@@ -245,6 +245,31 @@ insists on its own filename, symlink to this file rather than copying it.
     - That includes `-L`, a word spliced in from a variable, a command with a job behind `&`
       (in its substitutions too), a process substitution, and any curlrc unless the command
       starts with `curl -q`
+- **`rg`**
+  - The hook reads it with a validator of its own (`_check_rg`), and Layer A and the credential
+    check read its operands as they read `grep`'s
+    - Its `-f` and `--ignore-file` files too: ripgrep prints a line of either it can't parse
+  - Refused outright, as `grep`'s ugrep options are (`RG_REFUSED_OPTIONS`): the options that run a
+    program or pick where one runs, `--pre`, `--pre-glob`, `-z` and `--hostname-bin`, and
+    `--hyperlink-format`
+    - `--hyperlink-format` prints each path as an OSC 8 link to a URL the command spells, where
+      the output has colors
+    - In every spelling, with the values the command sets in place, a loop's included
+      (`_check_variants`)
+  - Left to the operator's rules, as for `gh` and `curl`: an operator's `Bash(rg ...)` rule
+    granted `rg` before it had a validator
+    - `--debug` and `--trace` (`RG_LOGGING_OPTIONS`): they print the globs of the ignore files
+      in the directories above the project, as Layer A leaves a read outside the working
+      directories
+    - A word the shell builds (`BUILT_WORDS_LEFT_TO_RULES`), which `grep` approves:
+      `PolicyStillUndecided`
+      - An unquoted wildcard: beside a file named `--pre=sh`, `rg x *` runs `sh` on each file
+      - A word whose first character a value the hook didn't read supplies, as `rg "$p" f`
+  - Known gap: a config file `RIPGREP_CONFIG_PATH` names gives ripgrep options, `--pre` included,
+    unless the command passes `--no-config`
+    - The variable is the operator's, set where the hook can't see it, as a startup file's alias
+      is; a command that sets it is refused
+    - Its file is trusted wherever it is, as a file in the read roots, which a session can write
 - **`Read()`**
   - The read scope takes in what the `Read()` allow rules of the project and the user name
     (`_read_rule_grants`)
