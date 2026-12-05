@@ -4805,6 +4805,66 @@ def _check_grep(args: list[str]) -> None:
         takes_next = len(letters) == len(arg) - 1 and f"-{letters[-1]}" in values
 
 
+# ripgrep's options that run a program, or that print a link the command chooses, by their long
+# names, from ripgrep 14.1.0's `--help`. In Claude Code's Bash tool `rg` is a function that runs
+# the ripgrep embedded in Claude Code, 14.1.1 there. ripgrep reads no abbreviation of a long
+# option: 14.1.0 fails `--hostname` and `--search-z` as unrecognized.
+# - `--pre-glob` runs nothing without a `--pre`, which a config file can give
+# - `--hyperlink-format` prints each path as an OSC 8 link to a URL it spells, wherever the
+#   output has colors, `--color=always` or `-p`; see `TERMINAL_CONTROL_BYTE`
+RG_REFUSED_OPTIONS = {
+    "--hostname-bin": "runs a program to name the host in a link",
+    "--hyperlink-format": "prints each path as a link to a URL the command spells",
+    "--pre": "runs a program on each file it searches",
+    "--pre-glob": "picks the files a --pre runs on",
+    "--search-zip": "runs a decompression program on each compressed file it searches",
+}
+
+# ripgrep's options that print the globs of each ignore file it reads, those in the directories
+# above the one it searches and git's global excludes file included, and the arguments its config
+# file gives: what files outside the working directories hold, as Layer A leaves to the rules
+RG_LOGGING_OPTIONS = frozenset({"--debug", "--trace"})
+
+
+def _check_rg(args: list[str]) -> None:
+    """Refuse ripgrep's options in `RG_REFUSED_OPTIONS`, and `-z`, `--search-zip` in short.
+
+    Leave `RG_LOGGING_OPTIONS` to the rules. As `_check_grep` reads them: a word that the flag
+    before it takes, as in `-e --pre` or `-g --pre=sh`, is not read as an option, nor any word
+    after `--`. `_check_command` reads each list again with the values the command sets in place,
+    and leaves a word the shell builds to the rules, `BUILT_WORDS_LEFT_TO_RULES`.
+
+    A config file that `RIPGREP_CONFIG_PATH` names gives ripgrep options of its own, `--pre`
+    among them, unless `--no-config` stops it. The variable is the operator's, set where the hook
+    can't see it, as a startup file's alias is: a command that sets it is refused.
+    """
+    spec = READER_SPECS["rg"]
+    values = spec["values"] | spec["files"]
+    takes_next = False
+    for arg in args:
+        if takes_next:
+            takes_next = False
+            continue
+        if arg == "--":
+            return
+        if not arg.startswith("-") or arg == "-":
+            continue
+        if arg.startswith("--"):
+            name, equals, _ = arg.partition("=")
+            if name in RG_REFUSED_OPTIONS:
+                raise NotReadOnly(f"rg's {name}, which {RG_REFUSED_OPTIONS[name]}: {arg}")
+            if name in RG_LOGGING_OPTIONS:
+                raise NoOpinion(
+                    f"rg's {name} prints what files outside the working directories hold: {arg}"
+                )
+            takes_next = not equals and name in values
+            continue
+        letters = _short_letters(arg, values)
+        if "z" in letters:
+            raise NotReadOnly(f"rg's -z, which {RG_REFUSED_OPTIONS['--search-zip']}: {arg}")
+        takes_next = len(letters) == len(arg) - 1 and f"-{letters[-1]}" in values
+
+
 def _check_jq(args: list[str]) -> None:
     r"""Validate jq: a filter language with no write and no exec, given two restrictions.
 
@@ -5185,6 +5245,7 @@ PROGRAM_VALIDATORS = {
     "hostname": _check_hostname,
     "jq": _check_jq,
     "printf": _check_printf,
+    "rg": _check_rg,
     "sed": _check_sed,
     "sort": _check_sort,
     "tail": _check_tail,
@@ -5201,6 +5262,13 @@ PROGRAM_VALIDATORS = {
 # working. Everything without a validator is out by construction --
 # a program in `READ_ONLY` has no flag worth forging.
 EXPANSION_UNSAFE = frozenset(PROGRAM_VALIDATORS) - {"printf"}
+
+# Programs of `EXPANSION_UNSAFE` that a word the shell builds leaves to the operator's rules,
+# rather than refuse outright: an operator's `Bash(rg ...)` rule granted `rg` before it had a
+# validator, and still may, as for `gh` and `curl`. Its validator refuses outright only what it
+# reads, such as `--pre`, and a word the shell builds is one it didn't read: beside a file named
+# `--pre=sh`, `rg x *` runs `sh` on each file it searches.
+BUILT_WORDS_LEFT_TO_RULES = frozenset({"rg"})
 
 
 def _check_command(
@@ -5370,6 +5438,14 @@ def _check_command(
     # word the validator cleared is not the word the program receives.
     # For `printf` only argument one can be an option, and it is the format, so that is
     # the one word read -- which is what leaves `printf '%s\n' "${var}"` alone.
+    # Refused outright, but for a program in `BUILT_WORDS_LEFT_TO_RULES`, here and for a wildcard
+    # below. Its validator reads first, with each value the command sets in place, so that a flag
+    # such a value spells is refused as it is written out, under a rule too: `for p in --pre=sh;
+    # do rg "$p" x f; done` as `rg --pre=sh x f`.
+    built_word = NoOpinion if program in BUILT_WORDS_LEFT_TO_RULES else NotReadOnly
+    if program in BUILT_WORDS_LEFT_TO_RULES:
+        PROGRAM_VALIDATORS[program](args)
+        _check_variants(PROGRAM_VALIDATORS[program], args, arg_tokens, spliced, parts, known_values)
     if program == "printf":
         suspect = list(zip(arg_tokens[:1], spliced[:1], strict=True))
     elif program in EXPANSION_UNSAFE:
@@ -5389,14 +5465,14 @@ def _check_command(
             # exempt -- `_is_bare_expansion_of` holds only for exactly `$f` or `${f}`.
             if _is_bare_expansion_of(word, parts, safe_names):
                 continue
-            raise NotReadOnly(
+            raise built_word(
                 f"an argument to {program} begins with an expansion: {_expand(word, parts)}"
             )
         shapes = _word_shapes(word, parts, known_values)
         if shapes is None:
             raise NoOpinion(TOO_MANY_SHAPES)
         if any(_flag_an_expansion_spells(shape) for shape in shapes):
-            raise NotReadOnly(
+            raise built_word(
                 f"an argument to {program} is a flag a value it never read spells: "
                 f"{_expand(word, parts)}"
             )
@@ -5433,10 +5509,10 @@ def _check_command(
         globbed = []
     for word, live, was_spliced in globbed:
         if live:
-            raise NotReadOnly(f"unquoted glob operand in {program}")
+            raise built_word(f"unquoted glob operand in {program}")
         expansion = None if was_spliced else _unclean_expansion(word, known_values)
         if expansion is not None:
-            raise NotReadOnly(
+            raise built_word(
                 f"bash may split or glob {expansion} where {program} gets it: "
                 f"{_expand(word, parts)}"
             )
@@ -5452,7 +5528,9 @@ def _check_command(
             _check_variants(_check_grep, args, arg_tokens, spliced, parts, known_values)
 
     # Fail-closed dispatch: either a dedicated validator, a purely read-only program, or reject
-    if program in PROGRAM_VALIDATORS:
+    if program in BUILT_WORDS_LEFT_TO_RULES:
+        pass  # its validator read it above, before the words the shell builds
+    elif program in PROGRAM_VALIDATORS:
         PROGRAM_VALIDATORS[program](args)
         # The validator read each word as spelled. With the values the command sets in place,
         # a word can be another flag: `q=o; sort -${q}ut in` is `sort -out in`, and
@@ -8184,6 +8262,62 @@ READER_SPECS = {
         "attached_values": {"--color", "--colour", "--context", "--group-separator"},
         "files": {"-f", "--file", "--exclude-from"},
     },
+    # From ripgrep 14.1.0's `--help`, which takes each value from the next word or after `=`.
+    # `--files`, `--type-list` and `--generate` leave no pattern operand. `--ignore-file` prints a
+    # line of its file it can't parse as a glob.
+    "rg": {
+        "pattern": True,
+        "script_flags": {"-e", "--regexp", "-f", "--file", "--files", "--generate", "--type-list"},
+        "values": {
+            "-A",
+            "-B",
+            "-C",
+            "-E",
+            "-M",
+            "-T",
+            "-d",
+            "-e",
+            "-g",
+            "-j",
+            "-m",
+            "-r",
+            "-t",
+            "--after-context",
+            "--before-context",
+            "--color",
+            "--colors",
+            "--context",
+            "--context-separator",
+            "--dfa-size-limit",
+            "--encoding",
+            "--engine",
+            "--field-context-separator",
+            "--field-match-separator",
+            "--generate",
+            "--glob",
+            "--hostname-bin",
+            "--hyperlink-format",
+            "--iglob",
+            "--max-columns",
+            "--max-count",
+            "--max-depth",
+            "--max-filesize",
+            "--path-separator",
+            "--pre",
+            "--pre-glob",
+            "--regex-size-limit",
+            "--regexp",
+            "--replace",
+            "--sort",
+            "--sortr",
+            "--threads",
+            "--type",
+            "--type-add",
+            "--type-clear",
+            "--type-not",
+        },
+        "files": {"-f", "--file", "--ignore-file"},
+    },
     "sed": {
         "pattern": True,
         "script_flags": {"-e", "--expression", "-f", "--file"},
@@ -8464,61 +8598,6 @@ def _file_operands(
 # - `recursive`: the flags it needs as well, unless it always recurses
 # - `stop`: the long flags that stop it, `diff --no-dereference`
 # - `default`: whether no operand is the working directory
-# - `pattern_free`: the flags that leave no pattern operand, as `rg --files` does
-RG_SPEC = {
-    "pattern": True,
-    "script_flags": {"-e", "--regexp", "-f", "--file", "--files", "--type-list"},
-    "values": {
-        "-A",
-        "-B",
-        "-C",
-        "-E",
-        "-M",
-        "-T",
-        "-d",
-        "-e",
-        "-f",
-        "-g",
-        "-j",
-        "-m",
-        "-r",
-        "-t",
-        "--after-context",
-        "--before-context",
-        "--color",
-        "--colors",
-        "--context",
-        "--context-separator",
-        "--dfa-size-limit",
-        "--encoding",
-        "--engine",
-        "--field-context-separator",
-        "--field-match-separator",
-        "--file",
-        "--glob",
-        "--hostname-bin",
-        "--hyperlink-format",
-        "--iglob",
-        "--ignore-file",
-        "--max-columns",
-        "--max-count",
-        "--max-depth",
-        "--max-filesize",
-        "--path-separator",
-        "--pre",
-        "--pre-glob",
-        "--regex-size-limit",
-        "--regexp",
-        "--replace",
-        "--sort",
-        "--sortr",
-        "--threads",
-        "--type",
-        "--type-add",
-        "--type-clear",
-        "--type-not",
-    },
-}
 LINK_FOLLOWERS = {
     "grep": {
         "spec": READER_SPECS["grep"],
@@ -8528,7 +8607,7 @@ LINK_FOLLOWERS = {
         "long_prefix": 5,
         "default": True,
     },
-    "rg": {"spec": RG_SPEC, "short": "L", "long": ("--follow",), "default": True},
+    "rg": {"spec": READER_SPECS["rg"], "short": "L", "long": ("--follow",), "default": True},
     "diff": {
         "spec": READER_SPECS["diff"],
         "follows_by_default": True,
