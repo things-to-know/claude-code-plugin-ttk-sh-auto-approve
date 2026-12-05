@@ -5238,7 +5238,7 @@ def _check_base64(args: list[str]) -> None:
 
 
 def _check_cd(args: list[str]) -> None:
-    """Validate cd: one directory operand, resolving inside the project.
+    """Validate cd: one directory operand, resolving inside the project or the scratchpad.
 
     A command is better written from the project root with project-relative paths, since
     that is what permission rules are written against. What this accepts is the slip, so
@@ -5252,6 +5252,11 @@ def _check_cd(args: list[str]) -> None:
     answers "how is this path written" and the question is "where does it land". ``cd``
     follows a symlink by default, so a link inside the project pointing anywhere is a
     path that reads as internal and is not.
+
+    The payload's ``scratchpad_dir`` is accepted as the project is, where the target stays in it
+    once each link is resolved, `_resolves_into_scratch`, as a path an argument names there is
+    (#100). Another session's is not, nor a link in this one that leads out of it. The reads
+    after it are placed from there, as after a `cd` inside the project: `_working_directories`.
     """
     for arg in args:
         if arg.startswith("-") and arg not in ("-L", "-P", "-@", "--"):
@@ -5271,9 +5276,11 @@ def _check_cd(args: list[str]) -> None:
     # from where the link leads, as `realpath` alone does. `realpath` resolves a link anywhere
     # along the way in either.
     joined = os.path.join(root, target)
-    for resolved in {*_resolutions(os.path.normpath(joined)), *_resolutions(joined)}:
-        if resolved != root and not resolved.startswith(root + os.sep):
-            raise NotReadOnly(f"cd outside the project: {target}")
+    for reading in {os.path.normpath(joined), joined}:
+        if _resolves_into_scratch(reading):
+            continue
+        if not all(_is_under(resolved, root) for resolved in _resolutions(reading)):
+            raise NotReadOnly(f"cd outside the project and the scratchpad: {target}")
 
 
 def _strip_timeout(args: list[str]) -> list[str]:
