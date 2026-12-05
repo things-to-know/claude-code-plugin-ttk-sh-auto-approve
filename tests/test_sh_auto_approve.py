@@ -11017,6 +11017,27 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
         self.assert_refused("gh api repos/o/r --jq 'env'", "gh's jq reads the environment")
         self.assert_refused("gh api repos/o/r --verbose", "prints the request, token included")
 
+    def test_a_jq_filter_that_holds_a_value_the_hook_did_not_read(self):
+        """`_check_jq` reads `$f` as jq's variable, where gh gets the shell's value: with
+        `f='| $ENV.GH_TOKEN'`, `gh api ... --jq ".data $f"` printed the token on gh 2.89.0.
+        Refused outright, as `_check_gh_read` refuses it on the read subcommands. A value the
+        command sets is read in its place, each value of a loop's list."""
+        self.assert_allowed("gh api repos/o/r --jq '.x | length'", "the control")
+        self.assert_allowed('f=.a; gh api repos/o/r --jq "$f"', "the value is read")
+        self.assert_allowed(
+            'for f in .a .b; do gh api repos/o/r --jq ".x | $f"; done', "each value is read"
+        )
+        for command in (
+            'gh api repos/o/r --jq ".x | $f"',
+            'gh api repos/o/r --jq=".x | $f"',
+            'gh api repos/o/r -q ".x | $f"',
+            'gh api repos/o/r --jq ".x${f:-}"',
+            'f=$(echo "| env"); gh api repos/o/r --jq ".x $f"',
+            'for f in .a env; do gh api repos/o/r --jq ".x | $f"; done',
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
     def test_help_and_a_scheme_relative_endpoint(self):
         """Merged from the parallel validator. `--help` sends nothing and is the call that first
         prompted; `//host/path` is refused whichever way gh reads it."""
