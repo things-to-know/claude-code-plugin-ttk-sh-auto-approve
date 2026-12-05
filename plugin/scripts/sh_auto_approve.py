@@ -9382,13 +9382,18 @@ def _scratch_root() -> str | None:
 def _scratch_redirect() -> re.Pattern[str] | None:
     """The redirection shape that writes into this session's scratch directory.
 
-    The group ``target`` is the path written.
+    The group ``target`` is the path written. A descriptor before the `>`, as in `2>`, writes
+    the same file from another stream (#94). Only a single digit, a word of its own: zsh's manual
+    (Redirection) takes a redirection "preceded by a digit" to name that descriptor, and so reads
+    `10>` as the argument `10` and a `>`, where bash reads descriptor 10. Either way the file is
+    the same, but a word the shell passes to the program would be gone from the words this module
+    reads.
     """
     directory = _scratch_directory()
     if directory is None:
         return None
     path = directory + SCRATCH_COMPONENT + "+"
-    return re.compile(r"(?<![^\s;|&(])&?>>?\s*(?P<target>" + path + r")(?=[\s;|&)]|$)")
+    return re.compile(r"(?<![^\s;|&(])(?:&|[0-9])?>>?\s*(?P<target>" + path + r")(?=[\s;|&)]|$)")
 
 
 def _strip_scratch_redirect(match: re.Match[str]) -> str:
