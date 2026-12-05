@@ -6405,6 +6405,18 @@ class _ReadGrants:
         directory is listed again only where it is reached with other states, and not at all
         where no pattern can match below it. Raises `OSError` past `MAX_WALKED_ENTRIES` entries,
         which `_in_scope` reads as out of scope.
+
+        Below a link only where it leads into a granted directory (`_leads_into_a_grant`), #136:
+
+        - A reader that doesn't follow links below its operands, as `ls`, `grep -r` and `git -C`
+          don't, reads nothing through one
+        - A reader that does, one of `LINK_FOLLOWERS`, has each link it follows placed on its own
+          (`_followed_links`): one that leads out of the grants is in scope only where it and
+          where it leads are in one root, whose reads no rule withholds
+        - Below a link into a grant, this walk reads each spelling such a reader does:
+          `_walk_for_links` lists a directory once, by the first path it reaches it by, so under
+          a rule for `<dir>/a*/c/secret`, with `<dir>/a` a link to `<dir>/b` and `<dir>/b/c` one
+          to `<dir>/d`, it may place `c` as `<dir>/b/c`, which the rule doesn't match
         """
         key = (absolute, _planned_links_key())
         if key not in self.walks:
@@ -6449,11 +6461,27 @@ class _ReadGrants:
                 )
                 if matched or real_matched:
                     return True
-                if (is_link or is_directory) and (alive or real_alive):
+                if (alive or real_alive) and (
+                    is_directory or (is_link and self._leads_into_a_grant(os.path.join(real, name)))
+                ):
                     spelled[os.path.join(directory, name)] = below
                     if not is_link:
                         real_states[os.path.join(real, name)] = real_below
         return False
+
+    def _leads_into_a_grant(self, link: str) -> bool:
+        """Whether ``link``, by its real directory, leads to a directory in a granted one.
+
+        Any of its `_resolutions` that is a directory, which the walk alone lists, below the real
+        path of any of ``directories``: not the path of a link an `ln` in the command makes, which
+        `_resolutions` gives where the `ln` fails. Raises `OSError` for one it can't resolve, which
+        `_in_scope` reads as out of scope, as the walk would.
+        """
+        return any(
+            os.path.isdir(target)
+            for target in _resolutions(link)
+            if any(_is_under(target, real) for _, real in self.directories)
+        )
 
 
 NO_READ_GRANTS = _ReadGrants([], [], [])
