@@ -79,6 +79,14 @@ insists on its own filename, symlink to this file rather than copying it.
     - The system's config, the user's and the environment's are the operator's own, and so is a
       hooks directory they name by an absolute path
       - A relative one names a directory of each repository, which decides what it holds
+    - In a command that writes into the scratchpad, git is no opinion where it may find its
+      repository there: where it runs there, or through a `.git` that leads there
+      (`_check_git_beside_a_scratch_write`)
+      - git reads its repository when it runs, after a write the command makes first: with
+        `.git/objects` and `.git/refs` there, a redirection of `.git/HEAD` and of a `.git/config`
+        that sets `core.fsmonitor` made git 2.43.0 run the program on a `git status`
+      - Wherever the write stands, as `_PLANNED_LINKS` for a link: a loop can run git after it
+      - At a cost: `git -C <scratchpad>/<worktree> log -1 > <scratchpad>/x` is no opinion
     - A directory the command may run in that isn't there is no opinion: git can't be asked
       there, and a program before git in the command may make it, as `tar x` under a rule
       - At a cost: the directories are an over-approximation, so a `cd` target the shell never
