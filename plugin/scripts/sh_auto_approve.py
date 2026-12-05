@@ -4054,7 +4054,7 @@ GH_API_BARE_FLAGS = {"-i", "--include", "--paginate", "--slurp", "--silent"}
 GH_API_HEADERS = re.compile(r"^\s*(?:accept|x-github-api-version)\s*:", re.IGNORECASE)
 
 
-def _check_gh(args: list[str]) -> None:
+def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
     """Validate ``gh api``: a GET to a GitHub endpoint, reading nothing it was not asked to.
 
     The subcommands ``GH_READ_SPECS`` lists are read by ``_check_gh_read`` and every other one
@@ -4067,14 +4067,22 @@ def _check_gh(args: list[str]) -> None:
       URL, and ``--hostname`` is refused, so the token goes to no host but the default
     * headers are limited to ``Accept`` and the API version, since a header can override a
       method; ``--verbose`` is refused, since it prints the request, credentials included
-    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``
+    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``;
+      and a filter that holds a value this module didn't read is refused, as
+      ``_check_gh_filter`` refuses it
     * an unknown flag, or a bundle such as ``-iX``, is refused rather than guessed at
+
+    ``unread`` says, word by word, whether gh gets text this module didn't read
+    (``_unread_words``). None reads each word as written, as for a list ``_check_variants``
+    gives, whose values the command sets.
     """
     # Merged from the parallel validator: `gh api --help` prints help and sends nothing. It is
     # the command that first prompted, and the flag loop below would refuse `--help` as unknown.
     if args[1:] in (["--help"], ["-h"]):
         return
 
+    if unread is None:
+        unread = [False] * len(args)
     endpoints: list[str] = []
     fields: list[str] = []
     explicit_get = False
@@ -4114,7 +4122,8 @@ def _check_gh(args: list[str]) -> None:
             if name in ("-H", "--header") and not GH_API_HEADERS.match(value):
                 raise NotReadOnly(f"gh api header outside Accept and the API version: {value}")
             if name in ("-q", "--jq"):
-                _check_jq([value])
+                # The word the value is: this one for `--jq=F`, the next for `--jq F`
+                _check_gh_filter(value, rewritten=index < len(args) and unread[index])
         elif arg in GH_API_BARE_FLAGS:
             pass
         elif arg.startswith("-"):
@@ -4515,6 +4524,95 @@ def _gh_give_up(words: list[str], rewritten: list[bool], start: int, reason: str
     """
     _check_gh_jq(words[start:], rewritten[start:])
     raise NoOpinion(reason)
+
+
+def _unread_words(
+    tokens: list[str],
+    live_globs: list[bool],
+    spliced: list[bool],
+    parts: list[tuple[str, str]],
+    known_values: dict[str, list[str] | None],
+) -> list[bool]:
+    """Word by word, whether the program gets text this module didn't read, for ``gh api``.
+
+    ``_rewritten_words``, save a value the command sets: ``_check_variants`` reads the word with
+    each of them in its place, so ``for f in .a .b; do gh api r --jq "$f"; done`` is read as
+    ``--jq .a`` and as ``--jq .b``. A word with a value it didn't read stays as spelled there,
+    as ``_arg_variants`` says, so ``--jq ".x | $f"`` reads ``$f`` as jq's variable where gh gets
+    the shell's value, ``| $ENV.GH_TOKEN`` among them. A word with more shapes than
+    ``_word_shapes`` reads counts as unread.
+
+    So do the words zsh rewrites where bash doesn't, which ``_word_shapes`` reads as bash does:
+    one where zsh reads past a name, ``_zsh_reads_past_a_name``, and one that spells an
+    operator of zsh's ``EXTENDED_GLOB`` unquoted, ``ZSH_GLOB_OPERATOR``, which a startup file
+    can set: zsh may then pass the name of a file the word matches, as for ``{a}#^b``, any
+    number of ``}`` and then anything but ``b``. A value an unquoted expansion puts in counts
+    too, ``_zsh_globs_a_value``, and so does a word of one spliced whole, as ``$q`` in
+    ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word, which zsh's
+    ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads, for the
+    expansion of a ``~`` and of a leading ``=``. A quoted splice's token is a placeholder.
+    """
+    unread = []
+    for token, glob, from_splice in zip(tokens, live_globs, spliced, strict=True):
+        if from_splice:
+            unread.append(
+                ZSH_GLOB_OPERATOR.search(token) is not None or _carries_tilde_or_equals(token)
+            )
+            continue
+        shapes = _word_shapes(token, parts, known_values)
+        unread.append(
+            glob
+            or _carries_tilde_or_equals(token)
+            or _carries_arithmetic(token, parts)
+            or ZSH_GLOB_OPERATOR.search(PLACEHOLDER.sub("x", token)) is not None
+            or _zsh_globs_a_value(token, known_values)
+            or _zsh_reads_past_a_name(token, parts)
+            or shapes is None
+            or any(UNREAD_VALUE in shape or OPERATOR_VALUE in shape for shape in shapes)
+        )
+    return unread
+
+
+def _zsh_globs_a_value(token: str, known_values: dict[str, list[str] | None]) -> bool:
+    """Whether an unquoted expansion in ``token`` puts in a value that spells a zsh operator.
+
+    zsh's ``GLOB_SUBST`` matches such a value as a pattern, as bash matches its own wildcards,
+    which ``_unclean_expansion`` refuses: with ``EXTENDED_GLOB`` too, zsh may pass a file's
+    name for ``x$q`` with ``q='#^b'``. Any ``~`` counts, since the text in front of the use decides
+    whether it starts the word. A name whose values this module didn't read is unread already.
+    """
+    return any(
+        any(ZSH_GLOB_OPERATOR.search(value) or "~" in value for value in values)
+        for match in UNQUOTED_EXPANSION.finditer(PLACEHOLDER.sub("", token))
+        if (values := known_values.get(match.group(1)))
+    )
+
+
+# What zsh reads after an unbraced `$name`, where bash leaves it as text: a subscript, as in
+# `$q[1]`, and a modifier, as in `$q:h` and `$q:s/x/@/`. Braces end the name for both shells, as
+# in `${q}[1]`.
+ZSH_NAME_SUFFIX = frozenset("[:")
+
+
+def _zsh_reads_past_a_name(token: str, parts: list[tuple[str, str]]) -> bool:
+    r"""Whether zsh reads a subscript or a modifier after an unbraced ``$name`` in ``token``.
+
+    In unquoted text and in double quotes alike: with ``q='\\'``, zsh gives ``"$q[1]"`` the
+    one backslash, where bash gives both and ``[1]``, and with ``n=x/f``, ``"$n:s/x/@/"`` is
+    ``@/f``, a file a ``-F`` field reads. A quote between the name and the suffix ends the name
+    for both, as in ``$q'[1]'`` and ``"$q"[1]``, so each piece is read alone.
+    """
+    pieces = PLACEHOLDER.split(token)
+    texts = pieces[0::2]
+    for index in pieces[1::2]:
+        kind, value = parts[int(index)]
+        if kind == DOUBLE_QUOTED:
+            texts.append(value)
+    return any(
+        match.group(2) is not None and text[match.end() : match.end() + 1] in ZSH_NAME_SUFFIX
+        for text in texts
+        for match in TEXT_EXPANSION.finditer(text)
+    )
 
 
 def _word_is_built(word: str) -> bool:
@@ -5775,7 +5873,11 @@ def _check_command(
 
     # Fail-closed dispatch: either a dedicated validator, a purely read-only program, or reject
     if program in PROGRAM_VALIDATORS:
-        PROGRAM_VALIDATORS[program](args)
+        if program == "gh":
+            # `gh api`, which refuses a `--jq` filter that holds a value this module didn't read
+            _check_gh(args, _unread_words(arg_tokens, live_globs, spliced, parts, known_values))
+        else:
+            PROGRAM_VALIDATORS[program](args)
         # The validator read each word as spelled. With the values the command sets in place,
         # a word can be another flag: `q=o; sort -${q}ut in` is `sort -out in`, and
         # `q=''; r=-o; sort ${q}${r}ut in` is too. Each list the program can get is read again.

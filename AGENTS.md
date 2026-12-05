@@ -269,6 +269,14 @@ insists on its own filename, symlink to this file rather than copying it.
     overturns
     - Except a loop variable it reads as above, within those limits: each value is read as the
       filter
+    - On `gh api`, a value the command sets, an assignment's or a loop's, is read in its place,
+      as for any other validator (`_unread_words`)
+      - As bash puts it in: a word zsh rewrites otherwise is refused, as for a subscript or a
+        modifier after an unbraced `$a`, in `"$a[1]"` or `"$a:h"`, or an operator of
+        `EXTENDED_GLOB`, unquoted or in a value an unquoted expansion puts in
+        - Spliced whole too, as `$q` in `q=.x#^b; gh api repos/o/r --jq $q`: `GLOB_SUBST` makes
+          the value's word eligible for filename generation, and for the expansion of a `~` and
+          of a leading `=`
   - Operators can drop native `Bash(gh ... view|list *)` allow rules for the subcommands the hook
     reads
     - A native rule still approves `--jq '$ENV.GH_TOKEN'`, and only a native deny rule stops that
