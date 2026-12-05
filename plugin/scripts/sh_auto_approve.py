@@ -1024,7 +1024,8 @@ GIT_TRUSTED_CONFIG_SCOPES = frozenset({"system", "global", "command"})
 #   repositories held (13 read on 2026-11-21): the format and filesystem keys, a remote's URLs
 #   and refspec, a branch's upstream, and the identity
 # - `include.path` and `extensions.worktreeconfig`, since git lists the keys either brings in
-#   as the repository's, where they are checked
+#   as the repository's, where they are checked. Not `include.path` in a command that writes into
+#   the scratchpad: git lists no key of a file that isn't there yet, and the write may make it
 # - `core.hookspath`, since the hooks directory is read wherever it is: `GIT_READ_HOOKS`
 # - A superproject's `submodule.active`, which `git clone --recurse-submodules` writes, and a
 #   submodule's `url` and `active`, which `git submodule add` and `init` write, and `branch`, a
@@ -3580,6 +3581,13 @@ def _check_git_repository(args: list[str], scope: _ReadScope | None) -> None:
         rows = list(zip(fields[0::2], fields[1::2], strict=True))
         own = [key for origin, key in rows if origin not in GIT_TRUSTED_CONFIG_SCOPES]
         for key in own:
+            # git lists the keys of a file an include names only once the file is there, and
+            # reads it when it runs, after a write the command makes first
+            if _WRITES_SCRATCH and key == "include.path":
+                raise NoOpinion(
+                    "git reads a file the repository's config includes, which the command may "
+                    "write first: include.path"
+                )
             if not _git_config_key_vouched(key, contacts_a_remote=contacts_a_remote):
                 raise NoOpinion(f"git reads a repository config key not known to be inert: {key}")
         # The last one set decides, and git lists the repository's after the operator's

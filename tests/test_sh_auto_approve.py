@@ -2197,6 +2197,29 @@ class ReadsWhatARepositoryHasGitRun(Verdicts, unittest.TestCase):
                         self.assert_no_opinion(f"{write}; git -C {directory} status")
                         self.assert_no_opinion(f"cd ./{directory} && {write} && git status")
 
+    def test_an_include_the_command_may_write(self):
+        """git lists the keys of a file an include names only once the file is there, so in a
+        command that writes into the scratchpad, `include.path` is no opinion wherever it
+        points: with `include.path = <scratch>/inc`, `printf` of a `core.fsmonitor` there, then
+        `git -C <repository> status`, made git 2.43.0 run the program. Each beside the same
+        command in a repository with no include, and git with no write, both approved."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            git_directory_at(project / "clean" / ".git", self.PLAIN)
+            (project / "elsewhere.gitconfig").write_text("[user]\n\tname = B\n")
+            for name, path in (("into", f"{scratch}/inc"), ("out", "../../elsewhere.gitconfig")):
+                git_directory_at(
+                    project / name / ".git", f"{self.PLAIN}[include]\n\tpath = {path}\n"
+                )
+            write = f"printf '[core]\\n\\tfsmonitor = x\\n' > {scratch}/inc"
+            with with_scratchpad_dir(str(scratch)):
+                for name in ("into", "out"):
+                    with self.subTest(name=name):
+                        self.assert_allowed(f"git -C {name} status", "no write")
+                        self.assert_allowed(f"{write} && git -C clean status", "no include")
+                        self.assert_no_opinion(f"{write} && git -C {name} status")
+
     def test_a_redirection_into_the_scratchpad_reads_the_command_once(self):
         """A redirection into the scratchpad is known before any segment is read, wherever it
         stands, so the command is read once, and git asked once from each directory: where its

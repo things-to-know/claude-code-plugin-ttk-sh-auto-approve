@@ -95,6 +95,10 @@ insists on its own filename, symlink to this file rather than copying it.
         - A `.git` file and a `commondir` read as git reads them (`_git_file_as_git_reads`): the
           whole file, less its trailing line endings, up to a NUL, a leading space included
           - One past `GIT_FILE_SIZE_CAP`, or not a regular file, is no opinion
+      - And where the repository's config sets `include.path`, wherever it points: git lists
+        the keys of a file an include names only once the file is there, and reads it when it
+        runs, after the write
+        - At a cost: an include out of the scratchpad is no opinion beside such a write too
       - Wherever the write stands, as `_PLANNED_LINKS` for a link: a loop can run git after it
         - The command is read again only where git was asked before the write was read
           (`_GIT_ASKED_UNWRITTEN`): a redirection is read before any segment
