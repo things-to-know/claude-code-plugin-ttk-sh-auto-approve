@@ -2083,6 +2083,163 @@ class ReadsWhatARepositoryHasGitRun(Verdicts, unittest.TestCase):
                 self.assert_no_opinion(f"git -C {scratch}/r status", "names a program")
                 self.assert_no_opinion(f"git -C {scratch}/r log -1", "the same")
 
+    def test_a_repository_the_command_writes_in_the_scratchpad(self):
+        """git was asked before the command ran, and a redirection the hook approves writes into
+        the scratchpad first: with `.git/objects` and `.git/refs` there, as the `Write` tool makes
+        them, `printf` of a `HEAD` and of a `config` that sets `core.fsmonitor`, then `git -C
+        <scratch> status`, made git 2.43.0 run the program. So in a command that writes there,
+        wherever the write stands, git is no opinion where it may find its repository there. Each
+        beside the same git command with no write, or with git where it finds none there."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            (scratch / ".git" / "objects").mkdir(parents=True)
+            (scratch / ".git" / "refs").mkdir()
+            git_directory_at(scratch / "clean" / ".git", self.PLAIN)
+            head = f"printf 'ref: refs/heads/main\\n' > {scratch}/.git/HEAD"
+            with with_scratchpad_dir(str(scratch)):
+                for approved, no_opinion in (
+                    (f"git -C {scratch} status", f"{head}; git -C {scratch} status"),
+                    (f"git -C {scratch} status", f"git -C {scratch} status; {head}"),
+                    (
+                        f"git -C {scratch}/clean log -1",
+                        f"for i in 1 2; do git -C {scratch}/clean log -1; {head}; done",
+                    ),
+                    (
+                        f"git -C {scratch}/clean log -1",
+                        f"git -C {scratch}/clean log -1 > {scratch}/log.txt",
+                    ),
+                    (
+                        f"git status > {scratch}/st.txt",
+                        f"git -C {scratch}/clean status > {scratch}/st.txt",
+                    ),
+                    (
+                        f'echo "$(git -C {scratch}/clean status)"',
+                        f'echo "$(git -C {scratch}/clean status)" > {scratch}/out.txt',
+                    ),
+                ):
+                    with self.subTest(no_opinion=no_opinion):
+                        self.assert_allowed(approved, "no write, or git finds no repository there")
+                        self.assert_no_opinion(no_opinion, "the write may come first")
+
+    def test_a_git_directory_the_write_may_complete(self):
+        """git skips a `.git` that isn't a git directory yet and reports the repository above
+        it, so `git rev-parse` names the project's, and a `mkdir` in the scratchpad can make
+        the one below valid: a `commondir` into the scratchpad, a `.git` that leads there, a
+        link for `objects`, and a bare directory whose `commondir` leads there. So each is read,
+        valid or not. Each beside the same command with no write, and the write beside git in a
+        directory with no pointer, both approved."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            (project / "clean").mkdir()
+            (project / "common" / ".git").mkdir(parents=True)
+            (project / "common" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (project / "common" / ".git" / "commondir").write_text(f"{scratch}/c\n")
+            (project / "link").mkdir()
+            (project / "link" / ".git").symlink_to(scratch / "g")
+            (project / "objects" / ".git" / "refs").mkdir(parents=True)
+            (project / "objects" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (project / "objects" / ".git" / "objects").symlink_to(scratch / "o")
+            (project / "bare").mkdir()
+            (project / "bare" / "HEAD").write_text("ref: refs/heads/main\n")
+            (project / "bare" / "commondir").write_text("../../scratch/scratchpad/b\n")
+            write = f"echo x > {scratch}/y"
+            config = f"printf '[core]\\n\\tfsmonitor = x\\n' > {scratch}/c/config"
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed(f"{write}; git -C clean status", "no pointer into it")
+                for directory in ("common", "link", "objects", "bare"):
+                    with self.subTest(directory=directory):
+                        self.assert_allowed(f"git -C {directory} status", "no write")
+                        self.assert_no_opinion(f"{write}; git -C {directory} status")
+                        self.assert_no_opinion(f"git -C {directory} log -1; {write}", "a loop")
+                # The review's chain, with `mkdir` under an operator's rule
+                with operator_rules(allow=["Bash(mkdir *)"]):
+                    make = f"mkdir -p {scratch}/c/objects {scratch}/c/refs"
+                    self.assert_allowed(f"{make} && {write} && git -C clean status", "the control")
+                    self.assert_no_opinion(f"{make} && {config} && git -C common status")
+                    self.assert_no_opinion(f"{make} && {config} && cd ./common && git status")
+
+    def test_a_pointer_as_git_reads_it(self):
+        """git takes a `commondir`, or a `.git` file's path after exactly `gitdir: `, whole, less
+        its trailing line endings and up to a NUL, and places one that doesn't start with `/` from
+        the git directory, or the `.git` file's directory. `_git_pointer` stripped both ends, and
+        skipped a long file or a control character, so git 2.43.0 took a common directory of the
+        scratchpad that the walk didn't: a leading space, a slash after it, and a directory ` `
+        to climb out of; 4100 slashes in front of its path; a control character in it; and a
+        `.git` file whose `gitdir:` the hook read as `/realrepo`. A file the hook won't read whole
+        is no opinion. Each beside the same git with no write, and the write beside git in a
+        directory with no pointer, both approved."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            (project / "clean").mkdir()
+            common = {
+                "space": " /" + os.path.relpath(scratch / "c", project / "space" / ".git" / " "),
+                "long": "/" * 4100 + str(scratch / "c").lstrip("/"),
+                "control": f"{scratch}/c\x01",
+                "nul": f"{scratch}/c\0/../../../outside",
+                "huge": f"{scratch}/c" + "\n" * 20_000,  # past `GIT_FILE_SIZE_CAP`
+            }
+            for name, text in common.items():
+                (project / name / ".git" / " ").mkdir(parents=True)
+                (project / name / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+                (project / name / ".git" / "commondir").write_text(text + "\n")
+            (project / "gitdir" / " ").mkdir(parents=True)
+            git_directory_at(project / "real")
+            (project / "real" / "config").symlink_to(scratch / "cfg")
+            (project / "gitdir" / ".git").write_text("gitdir:  /../../real\n")
+            write = f"echo x > {scratch}/y"
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed(f"{write}; git -C clean status", "no pointer into it")
+                for directory in (*common, "gitdir"):
+                    with self.subTest(directory=directory):
+                        self.assert_allowed(f"git -C {directory} status", "no write")
+                        self.assert_no_opinion(f"{write}; git -C {directory} status")
+                        self.assert_no_opinion(f"cd ./{directory} && {write} && git status")
+
+    def test_a_redirection_into_the_scratchpad_reads_the_command_once(self):
+        """A redirection into the scratchpad is known before any segment is read, wherever it
+        stands, so the command is read once, and git asked once from each directory: where its
+        keys are, where its hooks are, and where its repository is."""
+        with (
+            remotes_configured(self.PLAIN) as project,
+            unittest.mock.patch.object(
+                hook, "_run_git_uncached", wraps=hook._run_git_uncached
+            ) as run,
+        ):
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed("git -C ./ log -1", "the control")
+                self.assertEqual(2, run.call_count, "the keys and the hooks")
+                run.reset_mock()
+                self.assert_allowed(f"git -C ./ log -1 > {scratch}/x", "the write is known first")
+                self.assertEqual(3, run.call_count, "and where the repository is")
+                run.reset_mock()
+                self.assert_allowed(
+                    f'echo "$(git -C ./ log -1)" > {scratch}/x', "a substitution, read later"
+                )
+                self.assertEqual(3, run.call_count, "the same")
+                run.reset_mock()
+                self.assert_allowed(
+                    f'git -C ./ log -1; echo "$(echo x > {scratch}/y)"', "a write after git"
+                )
+                self.assertEqual(3, run.call_count, "the same")
+
+    def test_a_git_directory_in_the_scratchpad(self):
+        """A worktree finds its repository through its `.git`, which may lead into the scratchpad
+        from anywhere: here the scratchpad holds the repository whose worktree is the project.
+        The control: the same write, with the scratchpad elsewhere."""
+        with remotes_configured(self.PLAIN, worktree=True) as project:
+            write = f"git status > {project.parent}/main/st.txt"
+            with with_scratchpad_dir(str(project.parent / "main")):
+                self.assert_allowed("git status", "no write")
+                self.assert_no_opinion(write, "the repository's git directory is in it")
+            scratch = project.parent / "scratchpad"
+            scratch.mkdir()
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed(f"git status > {scratch}/st.txt", "the control")
+
     def test_where_there_is_no_repository(self):
         with (
             remotes_configured(self.PLAIN),

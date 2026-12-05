@@ -189,6 +189,8 @@ GLOBAL_CONFIG_SIZE_CAP = 32 * 1024 * 1024
 # single path, in which a control character is not one git wrote
 GIT_POINTER_SIZE_CAP = 4096
 GIT_POINTER_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+# A `commondir` or `.git` file `_git_file_as_git_reads` reads whole: past it, git still reads one
+GIT_FILE_SIZE_CAP = 4 * GIT_POINTER_SIZE_CAP
 
 # How long `ps` may take to print Claude Code's command line on macOS, where there is no /proc
 PARENT_COMMAND_LINE_TIMEOUT = 5.0
@@ -470,6 +472,14 @@ _SCRATCHPAD_DIR: str | None = None
 # with each parent directory resolved, mapped to the absolute paths it may lead to. Set by
 # `_classify` for each command, and read by `_resolutions`; see `_record_planned_links`.
 _PLANNED_LINKS: dict[str, set[str]] = {}
+
+# Whether the command being classified writes into this session's scratchpad, where it may build
+# a repository git then runs in: see `_check_git_beside_a_scratch_write`. Set by `_classify` for
+# each command, and by each write this module approves there as it reads it.
+_WRITES_SCRATCH = False
+# Whether `_check_git_repository` asked git while `_WRITES_SCRATCH` was still False, in the pass
+# `_classify` is reading: only then does a write it finds later have the command read again.
+_GIT_ASKED_UNWRITTEN = False
 
 # The setting sources the session loaded. `main()` sets it to None, so the first call that needs
 # it reads them from Claude Code's command line, once for this and `_UNSEEN_RULES`
@@ -3538,8 +3548,9 @@ def _check_git_repository(args: list[str], scope: _ReadScope | None) -> None:
     #118 records.
 
     Not read: a nested repository the index holds as a gitlink, whose config ``git status`` and
-    ``git diff`` run git under (#179), and what changes between this check and the command. A
-    key the operator's scope lists is trusted wherever its file is, as a file in the read roots
+    ``git diff`` run git under (#179), and what changes between this check and the command,
+    but for what this module approves the command to write: `_check_git_beside_a_scratch_write`.
+    A key the operator's scope lists is trusted wherever its file is, as a file in the read roots
     that ``~/.gitconfig`` links to or includes.
 
     Not decided here: ``git status``, ``git log -1`` and ``git diff``, which Claude Code 2.1.334
@@ -3550,12 +3561,17 @@ def _check_git_repository(args: list[str], scope: _ReadScope | None) -> None:
     command may yet make, as `tar x` under a rule. With no scope there is no directory to ask
     from, as for Layer A.
     """
+    global _GIT_ASKED_UNWRITTEN  # noqa: PLW0603 - per pass, as `_classify` resets it
     if scope is None:
         return
     bases = [cwd for cwd in scope.run_bases if UNREAD_VALUE not in cwd]
     _check_where_it_runs(_unvouched_directory(bases, _for_git(scope)))
     contacts_a_remote = _git_remote_names(args) is not None
     for cwd in bases:
+        if _WRITES_SCRATCH:
+            _check_git_beside_a_scratch_write(scope, cwd)
+        else:
+            _GIT_ASKED_UNWRITTEN = True
         listed = _run_git(scope, cwd, "config", "--list", "--show-scope", "--name-only", "-z")
         fields = listed[1].split("\0") if listed is not None and listed[0] == 0 else [None]
         # Each row is a scope and a key, each ended by a NUL
@@ -3582,6 +3598,146 @@ def _check_git_repository(args: list[str], scope: _ReadScope | None) -> None:
             # git prints the directory relative to where it ran
             if os.path.lexists(os.path.join(cwd, lines[0], name)):
                 raise NoOpinion(f"git may run a hook of the repository: {name}")
+
+
+def _check_git_beside_a_scratch_write(scope: _ReadScope, cwd: str) -> None:
+    """Leave git to the rules where the command may build or change its repository first.
+
+    This module approves a write into the scratchpad, and git reads what it finds there when it
+    runs, after the write, not when `_check_git_repository` asked it: with `.git/objects` and
+    `.git/refs` there, which the `Write` tool makes with no prompt, a redirection that writes
+    `.git/HEAD` and a `.git/config` that sets `core.fsmonitor` made git 2.43.0 run that program
+    on a ``git status`` in the same command. So in a command that writes there,
+    `_WRITES_SCRATCH`, git is no opinion where it may find its repository in the scratchpad:
+    - Where it runs there: it looks for one in that directory and each above it
+    - Where the repository it finds from elsewhere has its git directory or common directory
+      there, as a worktree whose `.git` points into the scratchpad: ``git rev-parse
+      --absolute-git-dir --git-common-dir``, which starts no program the config names. Where it
+      finds none, it looked only in ``cwd`` and above it, out of the scratchpad
+    - Where a directory git may take for one, from ``cwd`` up, leads there, valid now or not:
+      `_git_directory_into_scratch`. git skips one that isn't valid yet and reports the one
+      above it, and the write can make it valid
+    """
+    if _reaches_scratchpad(cwd):
+        raise NoOpinion(f"git may run in a repository the command writes, in the scratchpad: {cwd}")
+    try:
+        leading = _git_directory_into_scratch(cwd)
+    except (OSError, ValueError):
+        leading = cwd
+    if leading is not None:
+        raise NoOpinion(
+            f"git may take a repository the command writes, through {leading}, in the scratchpad"
+        )
+    found = _run_git(scope, cwd, "rev-parse", "--absolute-git-dir", "--git-common-dir")
+    if found is not None and found[0] != 0:
+        return
+    lines = found[1].splitlines() if found is not None else []
+    if len(lines) != 2:
+        raise NoOpinion(f"git cannot tell where its repository is from {cwd}")
+    for line in lines:
+        # git prints the common directory relative to where it ran
+        if _reaches_scratchpad(os.path.join(cwd, line)):
+            raise NoOpinion(
+                f"git reads a repository the command may write, in the scratchpad: {line}"
+            )
+
+
+# What git reads from a directory it takes for a git directory: it takes one with a `HEAD`, and
+# `objects` and `refs` in the directory its `commondir` names, if any, or in its own
+GIT_DIRECTORY_ENTRIES = ("HEAD", "objects", "refs", "commondir", "config", "config.worktree")
+GIT_COMMON_ENTRIES = ("objects", "refs", "config")
+
+
+def _git_directory_into_scratch(cwd: str) -> str | None:
+    """A path git may take its repository from, running in ``cwd``, that leads into the scratchpad.
+
+    git looks in ``cwd`` and each directory above it, and takes the first that holds a git
+    directory then: its `.git`, as a directory, a link or a file whose `gitdir:` names one, or the
+    directory itself, as a bare repository. One that isn't valid when `_check_git_repository`
+    asks is skipped, and git reports the one above it: a `.git` whose `commondir` names a
+    directory of the scratchpad that holds no `objects` and `refs` yet, which a `mkdir` there
+    makes. So each candidate is read in every directory up to `/`, valid or not, by text and
+    through each link: the candidate, each of `GIT_DIRECTORY_ENTRIES` that is there, the
+    directory its `commondir` names and each of `GIT_COMMON_ENTRIES` there. A missing entry out
+    of the scratchpad stays missing: this module approves no write anywhere else. A `.git` file
+    and a `commondir` are read as git reads them, `_git_file_as_git_reads`.
+
+    Up from the directory by its text and from where it leads, since git runs in the latter.
+    """
+    seen: set[str] = set()
+    for start in (os.path.normpath(cwd), os.path.realpath(cwd)):
+        directory = start
+        while directory not in seen:
+            seen.add(directory)
+            dot_git = os.path.join(directory, ".git")
+            candidates = [directory, dot_git]
+            if os.path.lexists(dot_git):
+                if _reaches_scratchpad(dot_git):
+                    return dot_git
+                text = _git_file_as_git_reads(dot_git) if os.path.isfile(dot_git) else None
+                if text is not None and text.startswith("gitdir: "):
+                    candidates.append(os.path.join(directory, text[len("gitdir: ") :]))
+            for candidate in candidates:
+                leading = _git_candidate_into_scratch(candidate)
+                if leading is not None:
+                    return leading
+            directory = os.path.dirname(directory)
+    return None
+
+
+def _git_candidate_into_scratch(git_dir: str) -> str | None:
+    """The path of `_git_directory_into_scratch` that leads from ``git_dir`` into the scratchpad."""
+    if _reaches_scratchpad(git_dir):
+        return git_dir
+    paths = [os.path.join(git_dir, name) for name in GIT_DIRECTORY_ENTRIES]
+    text = _git_file_as_git_reads(os.path.join(git_dir, "commondir"))
+    if text is not None:
+        common = os.path.join(git_dir, text)
+        if _reaches_scratchpad(common):
+            return common
+        paths += [os.path.join(common, name) for name in GIT_COMMON_ENTRIES]
+    for path in paths:
+        if os.path.lexists(path) and _reaches_scratchpad(path):
+            return path
+    return None
+
+
+def _git_file_as_git_reads(path: str) -> str | None:
+    """The text of a `commondir` or a `.git` file, as git reads it, or None where there is none.
+
+    git takes the whole file less its trailing line feeds and carriage returns, up to its first
+    NUL, and places a path that doesn't start with `/` from the git directory, or from the `.git`
+    file's directory. `_git_pointer` strips both ends, and skips a long file or one with a control
+    character: a leading space makes git read a relative path where it reads an absolute one.
+
+    Raises ``OSError`` for a file this module won't read whole, past `GIT_FILE_SIZE_CAP` or not a
+    regular file, which the caller takes as no opinion. None where the path isn't there, or is
+    below a file, as a `commondir` below a worktree's `.git` file is.
+    """
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not S_ISREG(info.st_mode) or info.st_size > GIT_FILE_SIZE_CAP:
+        raise OSError(f"a git pointer this module won't read whole: {path}")
+    return os.fsdecode(Path(path).read_bytes().rstrip(b"\r\n").split(b"\0", 1)[0])
+
+
+def _reaches_scratchpad(path: str) -> bool:
+    """Whether ``path`` is in this session's scratchpad, by its text or where it leads.
+
+    True where it can't be placed, past `MAX_RESOLUTIONS`.
+    """
+    root = _scratch_root()
+    if root is None:
+        return False
+    try:
+        resolved_root = os.path.realpath(root)
+        return _is_under(os.path.normpath(path), root) or any(
+            _is_under(resolved, resolved_root) for resolved in _resolutions(path)
+        )
+    except (OSError, ValueError):
+        return True
 
 
 def _git_config_key_vouched(key: str, *, contacts_a_remote: bool) -> bool:
@@ -9383,6 +9539,18 @@ def _scratch_redirect() -> re.Pattern[str] | None:
     return re.compile(r"(?<![^\s;|&(])&?>>?\s*(?P<target>" + path + r")(?=[\s;|&)]|$)")
 
 
+def _strip_scratch_redirect(match: re.Match[str]) -> str:
+    """A redirection `_scratch_redirect` matched, as nothing where it writes into the scratchpad.
+
+    Such a write marks the command as one that writes there, `_WRITES_SCRATCH`.
+    """
+    global _WRITES_SCRATCH  # noqa: PLW0603 - per command, as `_classify` resets it
+    if not _resolves_into_scratch(match["target"]):
+        return match.group(0)
+    _WRITES_SCRATCH = True
+    return " "
+
+
 def _resolves_into_scratch(path: str) -> bool:
     """Whether ``path`` is under this session's scratch directory once each link is resolved.
 
@@ -9759,22 +9927,31 @@ def _classify(command: str, depth: int = 0) -> None:
 
     A link an `ln` in the command makes is known only once that `ln` is read, which can be after
     a word the link leads through, as in a substitution's body, read last. So the command is
-    read again with the links the last pass found, until a pass finds no new one.
+    read again with the links the last pass found, until a pass finds no new one. A write into
+    the scratchpad is known the same way, once it is read, which can be after a git command a
+    loop runs again after it: `_WRITES_SCRATCH`. Only where git was asked before the write was
+    known, `_GIT_ASKED_UNWRITTEN`: a redirection marks it before any segment is read.
     """
-    global _PLANNED_LINKS, _READ_GRANTS, _OUTSIDE_SETTINGS  # noqa: PLW0603 - per command
+    global _PLANNED_LINKS, _READ_GRANTS, _OUTSIDE_SETTINGS, _WRITES_SCRATCH  # noqa: PLW0603
+    global _GIT_ASKED_UNWRITTEN  # noqa: PLW0603
     _PLANNED_LINKS = {}
     _READ_GRANTS = _OUTSIDE_SETTINGS = None
+    _WRITES_SCRATCH = False
     _WALKS.clear()
     try:
         for _ in range(MAX_LINK_PASSES):
             known = {key: set(targets) for key, targets in _PLANNED_LINKS.items()}
+            writes = _WRITES_SCRATCH
+            _GIT_ASKED_UNWRITTEN = False
             _classify_with(command, depth, None)
-            if known == _PLANNED_LINKS:
+            late_write = _WRITES_SCRATCH and not writes and _GIT_ASKED_UNWRITTEN
+            if known == _PLANNED_LINKS and not late_write:
                 return
         raise NotReadOnly("links that make further links, past what this module reads")
     finally:
         _PLANNED_LINKS = {}
         _READ_GRANTS = _OUTSIDE_SETTINGS = None
+        _WRITES_SCRATCH = False
         _WALKS.clear()
 
 
@@ -9859,10 +10036,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     stripped = SAFE_REDIRECTS.sub(" ", reduced)
     scratch_redirect = _scratch_redirect()
     if scratch_redirect is not None:
-        stripped = scratch_redirect.sub(
-            lambda match: " " if _resolves_into_scratch(match["target"]) else match.group(0),
-            stripped,
-        )
+        stripped = scratch_redirect.sub(_strip_scratch_redirect, stripped)
     # Each `<` target stripped here is checked once the working directories are known
     input_targets: list[str] = []
 
