@@ -222,7 +222,8 @@ A repository can commit `.claude/settings.json`, so one you clone can list sites
   `github.com`, `gist.github.com`, `raw.githubusercontent.com`, `gist.githubusercontent.com`,
   `discuss.python.org`, `bugs.python.org`, `pypi.org`, `claude.ai`. A `WebFetch` rule for one of
   them goes in your user settings instead
-- APIs, which aren't docs: `api.github.com` (the hook reads `gh api` GETs), `api.anthropic.com`
+- APIs, which aren't docs: `api.github.com` (the hook reads `gh api` GETs and GraphQL queries),
+  `api.anthropic.com`
 - Sites that only redirect, since `-L` prompts: `docs.anthropic.com` and `docs.claude.com`
   answer 301 to `platform.claude.com`, which is the host to list
 
