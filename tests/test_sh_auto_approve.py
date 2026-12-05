@@ -65,7 +65,8 @@ from a command that prompted in a real session.
           ResolvesThroughALinkTheCommandMakes, RefusesALinkARecursiveReadFollows,
           RefusesACredentialStoreAWildcardOrABaseReaches, ReadsWhatAWildcardMatches,
           ReadsAValueOnlyWhereTheShellHoldsIt, ReadsATildeAsEachShellExpandsIt,
-          RefusesAScratchPathThroughALinkOut, RefusesEgressThroughAnApprovedProgram
+          RefusesAScratchPathThroughALinkOut, ApprovesAMkdirOrTouchInTheScratchpad,
+          RefusesEgressThroughAnApprovedProgram
      9  Program identity, environment, and session state
           RefusesControlOfTheEnvironmentAndTheProgram, StripsTheWrapperTheHostStrips,
           RefusesBuiltinsThatRunAProgram, RefusesSessionScopedEnvironmentHandover,
@@ -8651,6 +8652,8 @@ class RefusesAScratchPathThroughALinkOut(Verdicts, unittest.TestCase):
         "wc -l AGENTS.md >> {}/f",
         "wc -l AGENTS.md 2> {}/f",
         "wc -l AGENTS.md 2>> {}/f",
+        "mkdir -p {}/d/e",
+        "touch {}/f",
     )
 
     @contextlib.contextmanager
@@ -8741,6 +8744,141 @@ class RefusesAScratchPathThroughALinkOut(Verdicts, unittest.TestCase):
                     self.assert_allowed(spelling.format(f"{scratch}/inner"), "the control")
                 with self._scratch(itself_a_link=True) as scratch:
                     self.assert_refused(spelling.format(f"{scratch}/inner"), "its path is a link")
+
+
+class ApprovesAMkdirOrTouchInTheScratchpad(Verdicts, unittest.TestCase):
+    """#121: `mkdir` and `touch` were no opinion, `unrecognized program`, so `mkdir -p
+    <scratchpad>/d` prompted, though a redirection that writes a file's content there was
+    approved. Each is now approved where every path it makes is in this session's scratchpad,
+    and stays no opinion elsewhere, so that an operator's rule still decides it.
+
+    In a scratchpad of its own, beside another session's: `inner`, `in` leading to it, and `out`
+    leading to a directory outside it. Each no opinion sits beside an approval under the same
+    setup.
+    """
+
+    @contextlib.contextmanager
+    def _scratch(self):
+        with tempfile.TemporaryDirectory(prefix="readonly_hook_writes_") as directory:
+            top = Path(os.path.realpath(directory))
+            scratch, other = (top / name / "scratchpad" for name in (SESSION_ID, "other"))
+            (scratch / "inner").mkdir(parents=True)
+            other.mkdir(parents=True)
+            (top / "outside").mkdir()
+            (scratch / "in").symlink_to("inner")
+            (scratch / "out").symlink_to(top / "outside")
+            with with_scratchpad_dir(str(scratch)):
+                yield scratch, other
+
+    def _pairs(self, pairs):
+        for approved, no_opinion in pairs:
+            with self.subTest(no_opinion=no_opinion):
+                self.assert_allowed(approved, "each path it makes is in the scratchpad")
+                self.assert_no_opinion(no_opinion, "one may not be")
+
+    def test_mkdir(self):
+        """Not `-m`, nor an option after an operand, which BSD's `mkdir` makes a directory of.
+        Nor a `..` anywhere, though one that ends in the scratchpad: `mkdir -p` makes each
+        missing directory along the path as written, so `<scratch>/a/../../x/../scratchpad/b`
+        makes `x` beside it."""
+        with self._scratch() as (s, other):
+            self._pairs(
+                (
+                    (f"mkdir -p {s}/a/b", f"mkdir -p {other}/a"),
+                    (f"mkdir {s}/a", "mkdir /tmp/a"),
+                    (f"mkdir {s}/a", "mkdir docs/new"),
+                    (f"mkdir {s}/a", "mkdir -p ~/a"),
+                    (f"mkdir -pv {s}/a", f"mkdir -m 700 {s}/a"),
+                    (f"mkdir --parents --verbose {s}/a", f"mkdir --mode=700 {s}/a"),
+                    (f"mkdir -- {s}/a", f"mkdir {s}/a -p"),
+                    (f"mkdir -p {s}/in/x", f"mkdir -p {s}/out/x"),
+                    (f's={s}; mkdir -p "$s/bodies"', 'mkdir -p "$d/bodies"'),
+                    (
+                        f"mkdir -p {s}/b && grep -c x README.md > {s}/b/1.md",
+                        f"mkdir -p {s}/*/x",
+                    ),
+                    (f"mkdir -p {s}/a/b", f"mkdir -p {s}/../x"),
+                    (f"mkdir -p {s}/a/b", f"mkdir -p {s}/a/../../x/../scratchpad/b"),
+                    (
+                        f"for d in a b; do mkdir -p {s}/$d; done",
+                        f"for d in 'a b'; do mkdir -p {s}/$d; done",
+                    ),
+                    (f"mkdir -p {s}/x", f"mkdir -p $(echo {s})/x"),
+                    (f"mkdir -p {s}/x", f"cd {s} && mkdir -p x"),
+                )
+            )
+            self.assert_refused_outright("mkdir -p ~/.ssh/x", "a credential store, as before")
+
+    def test_touch(self):
+        """Not `-h`, which sets the times of a link rather than where it leads, nor `-`, which
+        GNU's `touch` reads as its standard output. The file `-r` takes the times of is read as
+        any reader's file is. A `-d` that names a time zone file, which GNU's date parser loads,
+        and a value the shell fills in, which may, are left to the rules. So is a value the shell
+        matches against the directory: each match after the first is an operand, so
+        `touch -r * <scratch>/x` sets the times of the project's files."""
+        with self._scratch() as (s, other):
+            self._pairs(
+                (
+                    (f"touch {s}/a.txt", "touch README.md"),
+                    (f"touch {s}/x", f"touch {other}/x"),
+                    (f"touch {s}/in/f", f"touch {s}/out/f"),
+                    (f"touch -c -m {s}/x", f"touch -h {s}/x"),
+                    (f"touch -am {s}/x", f"touch --no-create {s}/x"),
+                    (
+                        f"touch -d 2020-01-01 {s}/x",
+                        f"touch -d 'TZ=\"/etc/localtime\" 2020-01-01' {s}/x",
+                    ),
+                    (f"touch -t 202001010000 {s}/x", f'touch -t "$t" {s}/x'),
+                    (f"touch -r README.md {s}/x", f"touch -r /etc/hostname {s}/x"),
+                    (f"touch -r '*' {s}/x", f"touch -r * {s}/x"),
+                    (f"touch -d '2020*' {s}/x", f"touch -d 2020* {s}/x"),
+                    (f"timeout 5 touch {s}/x", "timeout 5 touch README.md"),
+                    (f"touch {s}/x", "touch -"),
+                )
+            )
+
+    def test_a_link_the_command_makes(self):
+        """A path is placed through a link an `ln` in the same command makes, under an operator's
+        rule for it, as a read's is: `_PLANNED_LINKS`."""
+        with self._scratch() as (s, _), operator_rules(allow=["Bash(ln *)"]):
+            self._pairs(
+                (
+                    (
+                        f"ln -s {s}/inner {s}/l && mkdir -p {s}/l/x",
+                        f"ln -s {s.parent.parent} {s}/l && mkdir -p {s}/l/x",
+                    ),
+                    (
+                        f"ln -s {s}/inner {s}/l && touch {s}/l/x",
+                        f"ln -s {s.parent.parent} {s}/l && touch {s}/l/x",
+                    ),
+                )
+            )
+
+    def test_an_operators_rule_still_decides(self):
+        """What the hook doesn't approve is no opinion, never refused outright, so a rule for
+        the program still approves it, as before."""
+        with self._scratch() as (s, _), operator_rules(allow=["Bash(mkdir *)", "Bash(touch *)"]):
+            for command in ('mkdir -p "$d/bodies"', f"mkdir -m 700 {s}/a", "touch README.md"):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the operator's rule")
+
+    def test_git_after_it(self):
+        """`mkdir` makes the `objects` and `refs` a git directory needs, so git that may find its
+        repository in the scratchpad is no opinion in a command that makes one there, as for a
+        redirection there: `_check_git_beside_a_scratch_write`."""
+        with self._scratch() as (s, _):
+            build = (
+                f"mkdir -p {s}/r/.git/objects {s}/r/.git/refs && "
+                f"printf 'ref: refs/heads/main\\n' > {s}/r/.git/HEAD && "
+                f"printf '[core]\\n\\tfsmonitor = x\\n' > {s}/r/.git/config"
+            )
+            self._pairs(
+                (
+                    (f"git -C {s}/inner status", f"{build} && git -C {s}/r status"),
+                    (f"git -C {s}/inner status", f"mkdir -p {s}/x; git -C {s}/inner status"),
+                    (f"mkdir -p {s}/x && git status", f"touch {s}/x && git -C {s}/inner log -1"),
+                )
+            )
 
 
 @approvals_budgeted

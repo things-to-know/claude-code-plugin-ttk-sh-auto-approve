@@ -175,6 +175,16 @@ insists on its own filename, symlink to this file rather than copying it.
     - What comes in is the page, into Claude's context
       - The README says what to leave out of the list
     - Only the project's settings files widen it, through the list; see `curl` below
+  - Some approvals write, each only into the session's scratchpad: a redirection there, such as
+    `>`, `>>` or `2>`, and `mkdir` and `touch` (`_check_scratch_write`)
+    - Each path written resolves there through each link, as a read's does
+      (`_resolves_into_scratch`)
+    - A write there can build a repository that git then runs in: see git above
+      (`_check_git_beside_a_scratch_write`)
+    - `mkdir` and `touch` are read flag by flag; any other form is no opinion, so an operator's
+      rule still decides it
+      - Not `mkdir -m`, `touch -h`, or a `..` in a path: `mkdir -p` makes each directory along
+        the path as written
 - **Shell**:
   - The `Bash` tool runs bash or zsh: the user's `$SHELL` when it is one of them, or the one
     `CLAUDE_CODE_SHELL` names. Every rule has to hold under both grammars.

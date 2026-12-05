@@ -5175,6 +5175,130 @@ def _check_cd(args: list[str]) -> None:
             raise NotReadOnly(f"cd outside the project and the scratchpad: {target}")
 
 
+# The programs `_check_scratch_write` reads, each a write of a path the command names, contained
+# where that path is in this session's scratchpad, as a redirection there is (#121):
+# - `mkdir` makes an empty directory, and with `-p` each missing one above it; `-v` prints each.
+#   Not `-m` or `-Z`, which no case needs
+# - `touch` makes an empty file, or sets the times of one; `-a`, `-c` and `-m` choose which, and
+#   the word after `-d`, `-t` or `-r` gives them: a date, a stamp, or a file whose times it takes
+# A single-letter option may be bundled with the others of its program that take no value. Not
+# `-h`, which sets the times of a link rather than of where it leads.
+SCRATCH_WRITE_LETTERS = {"mkdir": frozenset("pv"), "touch": frozenset("acm")}
+SCRATCH_WRITE_LONG_FLAGS = {"mkdir": frozenset({"--parents", "--verbose"}), "touch": frozenset()}
+SCRATCH_WRITE_VALUE_FLAGS = {"mkdir": frozenset(), "touch": frozenset({"-d", "-t", "-r"})}
+
+
+def _check_scratch_write(
+    program: str,
+    args: list[str],
+    arg_tokens: list[str],
+    parts: list[tuple[str, str]],
+    scope: _ReadScope | None,
+) -> None:
+    """Approve `mkdir` or `touch` where each path it makes is in this session's scratchpad.
+
+    Each operand has to be one `_scratch_write_problem` places there, and each option one of
+    the `SCRATCH_WRITE_LETTERS`, `SCRATCH_WRITE_LONG_FLAGS` or `SCRATCH_WRITE_VALUE_FLAGS`, before
+    the first operand: GNU's getopt reads `mkdir <dir> -p` as an option, and BSD's as a directory
+    `-p`, made wherever the program runs. `touch -r` reads the times of its file, which the read
+    scope places as any reader's file. A `-d` whose value holds `TZ=`, in any letter case, is left
+    out: GNU's date parser loads the time zone file that names, and so is a value the shell fills
+    in, which may. So is a value the shell matches against the directory: each match after the
+    first is an operand, so `touch -r * <scratch>/x` sets the times of the project's files.
+
+    Anything else is no opinion, as before `mkdir` and `touch` had a validator, so that an
+    operator's rule for either still decides it. Either marks the command as one that writes
+    into the scratchpad, `_WRITES_SCRATCH`, where git may then find a repository it made: `mkdir`
+    makes the `objects` and `refs` a git directory needs.
+    """
+    global _WRITES_SCRATCH  # noqa: PLW0603 - per command, as `_classify` resets it
+    _WRITES_SCRATCH = True
+    if scope is None:
+        raise NoOpinion(f"{program} with no scope to place its paths in")
+    operands: list[int] = []
+    options_end = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if options_end or arg == "-" or not arg.startswith("-"):
+            operands.append(index - 1)
+            continue
+        if operands:
+            raise NoOpinion(f"{program} option after an operand, which BSD's reads as one: {arg}")
+        if arg == "--":
+            options_end = True
+        elif arg in SCRATCH_WRITE_VALUE_FLAGS[program] and index < len(args):
+            value, token = args[index], arg_tokens[index]
+            index += 1
+            if _globbed(token, value):
+                raise NoOpinion(
+                    f"{program} {arg} given a wildcard, whose matches are operands: {value}"
+                )
+            if (
+                "$" in value
+                or SUBSTITUTION_MARKER in value
+                or (arg == "-d" and "TZ=" in value.upper())
+            ):
+                raise NoOpinion(f"{program} {arg} given a value it may read a file by: {value}")
+            if arg == "-r":
+                problem = _read_scope_problem(token, value, parts, scope)
+                if problem is not None:
+                    raise NoOpinion(f"{program} reads {problem}")
+        elif not (
+            arg in SCRATCH_WRITE_LONG_FLAGS[program]
+            or (not arg.startswith("--") and set(arg[1:]) <= SCRATCH_WRITE_LETTERS[program])
+        ):
+            raise NoOpinion(f"{program} option not known to write only what it names: {arg}")
+    if not operands:
+        raise NoOpinion(f"{program} with nothing to make")
+    for position in operands:
+        problem = _scratch_write_problem(arg_tokens[position], args[position], parts, scope)
+        if problem is not None:
+            raise NoOpinion(f"{program} writes {problem}")
+
+
+def _scratch_write_problem(
+    token: str, text: str, parts: list[tuple[str, str]], scope: _ReadScope
+) -> str | None:
+    """Why a path a program makes, ``text``, may be outside this session's scratchpad, or None.
+
+    The path the program gets is placed as the read scope places a file operand: each reading of
+    its tildes, each value the command gives a variable in it (`_resolve_variables`), and each
+    field the shell splits it into, from each directory the command may run in. Each has to be in
+    the scratchpad, `_in_scratchpad`. Not a path the shell matches against the directory, which
+    names what the directory holds, nor `-`, which `touch` reads as its standard output.
+
+    Nor a path with a `..` anywhere, though one that stays in the scratchpad: `mkdir -p` makes
+    each missing directory along the path as written, so `<scratch>/../x/../<scratch's name>/y`
+    makes `x` beside the scratchpad, and ends in it.
+    """
+    if text == "-":
+        return "its standard output, as `touch -` reads it"
+    if SUBSTITUTION_MARKER in text:
+        return "a path produced by a command"
+    for reading in _tilde_readings(token, parts):
+        if UNREAD_VALUE in reading:
+            return f"a path in a directory the shell picks: {text}"
+        candidates = _resolve_variables(reading, scope)
+        if candidates is None:
+            return f"a path this module cannot resolve: {text}"
+        for unpicked, picked in map(_unpicked, candidates):
+            for field in _fields(token, unpicked):
+                if picked or _globbed(token, field):
+                    return f"the paths a wildcard matches: {field}"
+                path = _expand_home(field, tilde=False)
+                if ".." in path.split("/"):
+                    return f"a path through a `..`: {field}"
+                absolutes = (
+                    [path] if path.startswith("/") else [os.path.join(b, path) for b in scope.bases]
+                )
+                for absolute in absolutes:
+                    if not _in_scratchpad(absolute):
+                        return f"outside this session's scratchpad: {field}"
+    return None
+
+
 def _strip_timeout(args: list[str]) -> list[str]:
     """The command ``timeout`` will run, with its own options and its duration removed.
 
@@ -5392,6 +5516,12 @@ def _check_command(
     # sites the project lists, and whether the shell may not wait for the command.
     if program == "curl":
         _check_curl(args, _rewritten_words(arg_tokens, live_globs, parts), spliced, scope)
+        return
+
+    # `mkdir` and `touch` return here for the same reason, and read each word themselves: they
+    # are approved only where each path they make is in this session's scratchpad
+    if program in SCRATCH_WRITE_LETTERS:
+        _check_scratch_write(program, args, arg_tokens, parts, scope)
         return
 
     # `command grep` and `command find` run the system's program, as its path does: `command`
@@ -7993,18 +8123,7 @@ def _in_scope_unguarded(absolute: str, scope: _ReadScope) -> bool:
     normal = os.path.normpath(absolute)
     if normal in DEVICE_READS:
         return True
-    # The scratchpad holds a path as a root does, by the path: `absolute` is the text the program
-    # gets, which the callers have already expanded, so `<scratch>/HEAD~1` and `<scratch>/a b` are
-    # the files they name. `SCRATCH_COMPONENT`'s characters are for the redirection, which reads
-    # the command's own text. A directory below a value this module didn't read is none to place
-    # a path in: `UNREAD_VALUE`, #72.
-    scratch = _scratch_root()
-    if (
-        scratch is not None
-        and _is_under(normal, scratch)
-        and UNREAD_VALUE not in normal
-        and _resolves_into_scratch(absolute)
-    ):
+    if _in_scratchpad(absolute):
         return True
     # Resolved as given, not as `normpath` reads it: the kernel resolves a link before the `..`
     # after it, so `l/../x` is the `x` beside where `l` leads, and `realpath` does the same.
@@ -8017,6 +8136,25 @@ def _in_scope_unguarded(absolute: str, scope: _ReadScope) -> bool:
             and _scope_grants(scope).cover(absolute, resolved)
         )
         for resolved in resolutions
+    )
+
+
+def _in_scratchpad(absolute: str) -> bool:
+    """Whether ``absolute`` is in this session's scratchpad, by its path and where it leads.
+
+    The scratchpad holds a path as a root does, by the path: ``absolute`` is the text the program
+    gets, which the callers have already expanded, so `<scratch>/HEAD~1` and `<scratch>/a b` are
+    the files they name. `SCRATCH_COMPONENT`'s characters are for the redirection, which reads
+    the command's own text. A directory below a value this module didn't read is none to place
+    a path in: `UNREAD_VALUE`, #72.
+    """
+    scratch = _scratch_root()
+    normal = os.path.normpath(absolute)
+    return (
+        scratch is not None
+        and _is_under(normal, scratch)
+        and UNREAD_VALUE not in normal
+        and _resolves_into_scratch(absolute)
     )
 
 
