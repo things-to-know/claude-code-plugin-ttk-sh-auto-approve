@@ -185,7 +185,7 @@ insists on its own filename, symlink to this file rather than copying it.
 - **`gh`**
   - The hook reads `gh api` GETs itself
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
-    `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
+    `run list|view`, `issue view|list`, `repo view`, `search issues|prs|code` and `label list`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each
       value (`_gh_loop_turns`)
       - Only where every word the shell rewrites is such a use
@@ -210,7 +210,9 @@ insists on its own filename, symlink to this file rather than copying it.
           - At a cost: `for r in o/secret o/a; do true; done; gh repo view $r` is refused under
             a deny rule for `o/secret`
   - It leaves any other subcommand, and a flag the table doesn't list, to the operator's rules
-    - Read-only ones too, such as `gh pr status`, `gh repo list` and `gh search code`
+    - Read-only ones too, such as `gh pr status`, `gh repo list` and `gh search repos`
+    - And an alias, such as `gh label ls` or `gh pr ls`: the table keys a subcommand by the name
+      written
   - A `--jq` that reads the environment, or that the shell rewrites, is refused, which no rule
     overturns
     - Except a loop variable it reads as above, within those limits: each value is read as the

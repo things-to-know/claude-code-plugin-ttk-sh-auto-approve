@@ -89,7 +89,7 @@ from a command that prompted in a real session.
           RefusesAwsCallsThatPrintASecret, ApprovesGcloudHelpForABlockedVerb,
           RefusesGcloudCallsThatWriteLocallyOrExecute, RefusesGhApiCallsThatWriteOrLeak,
           ApprovesReadOnlyGhSubcommands, RefusesGhFlagsThatOpenOrWait, ReadsGhSearchQueries,
-          RefusesGhJqThatReadsTheEnvironment
+          ReadsGhSearchCodeAndLabelList, RefusesGhJqThatReadsTheEnvironment
     14  The operator's own rules: the second tier
           OperatorRules, OperatorRuleFileRobustness, ARepresentativeRuleFile,
           AppliesOnlyTheProjectFilesClaudeCodeApplies
@@ -563,7 +563,7 @@ SITE_APPROVED_BEYOND_HOST: frozenset[str] = frozenset(
     # here bare, because `-f` takes its program from a file and `$ENV` prints the session's
     # credentials; nothing in its grammar writes a file or runs a program.
     | {"jq"}
-    # `gh`, for `gh api` GETs and the read-only `pr`, `run`, `issue` and `repo` subcommands; its
+    # `gh`, for `gh api` GETs and the read-only subcommands `GH_READ_SPECS` lists; its
     # validators give every other subcommand back to the operator's rules, and refuse any
     # method, body, host, header or `--jq` that is not a read.
     | {"gh"}
@@ -10980,8 +10980,8 @@ class RefusesGcloudCallsThatWriteLocallyOrExecute(Verdicts, unittest.TestCase):
 class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
     """`gh api` is a generic HTTP client holding the operator's token. A GET to a REST path
     is a read; everything that changes the method, sends a body, picks the host, or prints
-    the token is not. `gh pr|run|issue|repo` reads have their own classes below; every other
-    subcommand is the operator's rules' to grant."""
+    the token is not. The reads `GH_READ_SPECS` lists have their own classes below; every
+    other subcommand is the operator's rules' to grant."""
 
     def test_a_get_to_a_rest_path_is_approved(self):
         self.assert_allowed(
@@ -11229,11 +11229,89 @@ class ReadsGhSearchQueries(Verdicts, unittest.TestCase):
 
     def test_other_search_verbs_and_flags_are_left_to_the_rules(self):
         self.assert_allowed("gh search issues crash --locked", "the control")
-        self.assert_no_opinion("gh search code crash")
         self.assert_no_opinion("gh search repos crash")
         self.assert_no_opinion("gh search commits crash")
         self.assert_no_opinion("gh search issues crash --locked=maybe", "not `true` or `false`")
         self.assert_no_opinion("gh search issues crash --draft", "`--draft` is for `prs` only")
+
+
+class ReadsGhSearchCodeAndLabelList(Verdicts, unittest.TestCase):
+    """`gh search code` and `gh label list` reads (#193): a code search behind a claim that no
+    other repository uses a name, and a repository's labels before filing an issue. Each was a
+    prompt. Each refusal sits beside a control approved under the same setup."""
+
+    def test_the_commands_that_prompted(self):
+        self.assert_allowed("gh search code SOME_VARIABLE_NAME --owner example-org --limit 50")
+        self.assert_allowed(
+            "gh label list --repo example-org/example-repo --limit 200 --json name --jq '.[].name'"
+        )
+
+    def test_in_a_compound(self):
+        self.assert_allowed(
+            "gh repo view example-org/example-repo --json visibility;"
+            " gh label list --repo example-org/example-repo --json name --jq '.[].name'"
+            " | grep -i bug"
+        )
+
+    def test_a_search_query_and_its_filters(self):
+        """The query is any number of words, after a `--` too, as for `gh search issues`."""
+        for command in (
+            "gh search code panic --repo cli/cli --json path,repository --jq '.[].path'",
+            "gh search code lint --filename package.json --match path",
+            "gh search code -L5 --language go --extension go --size '<100' panic",
+            "gh search code -- -path:test panic",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command)
+
+    def test_a_label_listing_and_its_filters(self):
+        self.assert_allowed("gh label list -S bug --sort name")
+        self.assert_allowed("gh label list --order desc -L 5")
+
+    def test_a_browser_or_a_template_is_left_to_the_rules(self):
+        self.assert_allowed(
+            "gh search code SOME_VARIABLE_NAME --owner example-org --limit 50", "the control"
+        )
+        self.assert_no_opinion(
+            "gh search code SOME_VARIABLE_NAME --owner example-org --limit 50 --web"
+        )
+        self.assert_no_opinion("gh search code SOME_VARIABLE_NAME -w")
+        self.assert_allowed("gh search code lint --filename package.json", "the control")
+        self.assert_no_opinion("gh search code lint -t '{{.}}'")
+        self.assert_allowed("gh label list --repo example-org/example-repo", "the control")
+        self.assert_no_opinion("gh label list --repo example-org/example-repo --web")
+        self.assert_no_opinion("gh label list -t '{{.}}'")
+
+    def test_a_filter_that_reads_the_environment_is_refused(self):
+        self.assert_allowed(
+            "gh search code panic --repo cli/cli --json path --jq '.[].path'", "the control"
+        )
+        self.assert_refused_outright(
+            "gh search code panic --repo cli/cli --json path --jq '$ENV.GH_TOKEN'"
+        )
+        self.assert_allowed(
+            "gh label list --repo example-org/example-repo --json name --jq '.[].name'",
+            "the control",
+        )
+        self.assert_refused_outright(
+            "gh label list --repo example-org/example-repo --json name --jq 'env'"
+        )
+
+    def test_a_repository_is_owner_slash_repo(self):
+        """`gh label list` takes the `[HOST/]OWNER/REPO` of every repository command, so a host
+        there would send the token to it; `gh search code` filters on `OWNER/REPO`, and keeps
+        the same check."""
+        self.assert_allowed("gh search code panic --repo cli/cli", "the control")
+        self.assert_no_opinion("gh search code panic --repo github.example.com/cli/cli")
+        self.assert_allowed("gh label list -R example-org/example-repo", "the control")
+        self.assert_no_opinion("gh label list -R github.example.com/example-org/example-repo")
+
+    def test_where_it_stops(self):
+        """An operand, another label verb, and an alias stay the operator's rules' to grant."""
+        self.assert_allowed("gh label list", "the control")
+        self.assert_no_opinion("gh label list bug", "`list` takes no operand")
+        self.assert_no_opinion("gh label create bug")
+        self.assert_no_opinion("gh label ls", "an alias is a key of its own")
 
 
 class RefusesGhJqThatReadsTheEnvironment(Verdicts, unittest.TestCase):
