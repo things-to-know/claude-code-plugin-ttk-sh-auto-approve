@@ -101,7 +101,8 @@ insists on its own filename, symlink to this file rather than copying it.
       (#206)
       - So the check decides what Claude Code would prompt for, such as `git -C <dir> status`,
         and what the hook approves by an operator's rule beside its own reads
-    - Known gap: a directory `CDPATH` may take a `cd` to, where git isn't asked (#118)
+    - A directory `CDPATH` may take a `cd` to is no opinion, as for every program: see Shell
+      below (#118)
     - `gh` isn't held to it: the git commands gh 2.104.0 ran to find its repository started
       neither a `core.fsmonitor` nor a `post-index-change`
   - A reader that follows links while it recurses, such as `grep -R`, reads where they lead
@@ -196,6 +197,16 @@ insists on its own filename, symlink to this file rather than copying it.
       - A value the two shells store differently, as `x=~"/y"`, is not read
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
+  - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or
+    `../`, leaves every program in the command to the rules, wherever it stands (#118)
+    - A startup file the hook can't read may set `CDPATH`: with a `sub` in both, bash 5.2.37
+      took `CDPATH`'s
+    - The read scope places it below `UNREAD_VALUE` (`_cdpath_redirects`), as for `cd "$d"`
+    - At a cost: `cd docs && ls` is no opinion, where `cd ./docs && ls` is approved
+      - And `cd docs && wc -l < f` is refused outright, under any rule, as an input redirection
+        after `pushd "$d"` is
+    - And for a word `cd` that is no command, which `_directory_targets` reads as a move too, as
+      in `grep -w cd README.md`
 - **Fail closed.** Print nothing unless the command is proven read-only. On
   any error, exit 0 with no output. Never exit 2: that blocks the call instead
   of handing it to the user. A crash or timeout also falls back to the normal
