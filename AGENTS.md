@@ -292,20 +292,27 @@ insists on its own filename, symlink to this file rather than copying it.
       - Through the walk a reader that follows links walks (`_walk_directories`)
         - Below a link, as below a directory, only where a rule can still match there
         - And only where it leads to a directory in a grant (`_leads_into_a_grant`), #136
-          - A reader that doesn't follow links reads nothing through one
-          - One that does is refused a link out of its grant (`_followed_links`), unless a root
-            holds both the link and where it leads, whose reads no rule withholds
+          - A reader that follows links is refused a link out of its grant (`_followed_links`),
+            unless a root holds both the link and where it leads, whose reads no rule withholds
           - Into any grant, not only one that holds the link: with grants for `<dir>` and
             `<dir>/b`, and `<dir>/b` a link out of `<dir>`, a link below it into `<dir>` is read
             as a path below `<dir>`, which the grant for `<dir>` takes
-        - Below a link into a grant, for every reader: the walk for the links a reader follows
-          lists a directory once, by the first path it reaches it by
-          - So in `grep -R x <dir> <dir>/b`, where `<dir>/a` is a link to `<dir>/b` and
-            `<dir>/b/c` one to `<dir>/d`, it places `c` as `<dir>/b/c` alone, and misses a rule
-            for `<dir>/a*/c/secret`, which this walk matches
-          - At a cost: under a rule such as `Read(//**/.env)`, a link to a large tree in a grant
-            withholds the directory from `ls` and `grep -r` too, a cost the README's "`Read()`
-            rules" section names
+        - And only for a reader that follows links (`_reader_scope`), #136
+          - `ls`, `ls -R`, `grep -r`, `du` and `diff --no-dereference` read nothing through one,
+            nor does `cat` or `stat` of a directory
+          - A follower's operands are walked through the links into a grant, beside the walk
+            below each link it follows: the walk for those links lists a directory once, by the
+            first path it reaches it by
+            - So in `grep -R x <dir> <dir>/b`, where `<dir>/a` is a link to `<dir>/b` and
+              `<dir>/b/c` one to `<dir>/d`, it places `c` as `<dir>/b/c` alone, and misses a
+              rule for `<dir>/a*/c/secret`, which the walk below the link `<dir>/a` matches
+            - In `grep -R x <dir> <dir>/a`, it places `c` as `<dir>/a/c` alone, and misses a
+              rule for `<dir>/b*/c/secret`, which the walk below the operand `<dir>` matches
+          - And what a wildcard that matches at any depth reaches (`GLOB_AT_ANY_DEPTH`), whatever
+            the reader: the shell may match through a link, as zsh's `***` does
+          - At a cost: git is walked as a follower, whatever the subcommand, so under a rule such
+            as `Read(//**/.env)`, a link to a large tree in a grant withholds the directory from
+            `git -C`, a cost the README's "`Read()` rules" section names
       - From where the path leads, a link before the `..` after it
       - Not at all where no rule can match below the directory
   - Nothing is granted while a settings file the hook reads can't be read

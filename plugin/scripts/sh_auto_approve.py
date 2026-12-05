@@ -5505,7 +5505,8 @@ def _check_command(
     # Outside them, or unresolvable, is not a verdict this module can give; the operator's
     # own allow rules decide, as they do for any program the module cannot read.
     if program in READER_SPECS:
-        _check_read_scope(program, _file_operands(program, args), args, arg_tokens, parts, scope)
+        reads = _reader_scope(program, args, scope)
+        _check_read_scope(program, _file_operands(program, args), args, arg_tokens, parts, reads)
     # And for a link it follows while it recurses, wherever the link is (#63)
     if program in LINK_FOLLOWERS:
         values = {**known_values, **_picked_values(scope.loop_values)}
@@ -6301,7 +6302,7 @@ class _ReadGrants:
         # makes, for the command being classified
         self.walks: dict[tuple, bool] = {}
 
-    def cover(self, absolute: str, resolved: str) -> bool:
+    def cover(self, absolute: str, resolved: str, *, follows_links: bool = True) -> bool:
         """Whether a rule grants the read of ``absolute``, which leads to ``resolved``.
 
         ``absolute`` is the path as the program gets it. As Claude Code applies an allow rule, it,
@@ -6309,7 +6310,8 @@ class _ReadGrants:
         leads out of it is not covered. The path a rule names, and its real path, are both the
         directory or file it grants, as ``/tmp`` and ``/private/tmp`` are on macOS. As Claude Code
         applies a deny rule, no deny or ask rule may match either, nor a directory above them,
-        nor, where ``resolved`` is a directory, anything below it: `_withheld_below`.
+        nor, where ``resolved`` is a directory, anything below it, through the links below it
+        where ``follows_links``: `_withheld_below`.
         """
         normal = os.path.normpath(absolute)
         if UNREAD_VALUE in normal or UNREAD_VALUE in resolved:
@@ -6321,7 +6323,9 @@ class _ReadGrants:
             return False
         if any(self._run(_path_components(path))[1] for path in (normal, resolved)):
             return False
-        return not (os.path.isdir(resolved) and self._withheld_below(absolute))
+        return not (
+            os.path.isdir(resolved) and self._withheld_below(absolute, follows_links=follows_links)
+        )
 
     def _run(
         self, components: Iterable[str], states: tuple[frozenset[int], ...] | None = None
@@ -6394,7 +6398,7 @@ class _ReadGrants:
             len(pattern) in current for pattern, current in zip(self.patterns, states, strict=True)
         )
 
-    def _withheld_below(self, absolute: str) -> bool:
+    def _withheld_below(self, absolute: str, *, follows_links: bool = True) -> bool:
         """Whether a deny or ask rule matches anything below ``absolute``, a directory.
 
         A read of the directory may read it: `grep -r`, `git -C`, `ls`. Read from the disk by
@@ -6406,24 +6410,28 @@ class _ReadGrants:
         where no pattern can match below it. Raises `OSError` past `MAX_WALKED_ENTRIES` entries,
         which `_in_scope` reads as out of scope.
 
-        Below a link only where it leads into a granted directory (`_leads_into_a_grant`), #136:
+        Below a link only where ``follows_links`` and it leads into a granted directory
+        (`_leads_into_a_grant`), #136:
 
-        - A reader that doesn't follow links below its operands, as `ls`, `grep -r` and `git -C`
-          don't, reads nothing through one
+        - A reader that doesn't follow links below its operands, as `ls`, `grep -r` and `du`
+          don't, reads nothing through one: `_reader_scope`
         - A reader that does, one of `LINK_FOLLOWERS`, has each link it follows placed on its own
           (`_followed_links`): one that leads out of the grants is in scope only where it and
           where it leads are in one root, whose reads no rule withholds
-        - Below a link into a grant, this walk reads each spelling such a reader does:
-          `_walk_for_links` lists a directory once, by the first path it reaches it by, so under
-          a rule for `<dir>/a*/c/secret`, with `<dir>/a` a link to `<dir>/b` and `<dir>/b/c` one
-          to `<dir>/d`, it may place `c` as `<dir>/b/c`, which the rule doesn't match
+        - Below a link into a grant, this walk reads each spelling such a reader does, which
+          `_walk_for_links` doesn't: it lists a directory once, by the first path it reaches it
+          by. With `<dir>/a` a link to `<dir>/b` and `<dir>/b/c` one to `<dir>/d`, it may place
+          `c` as `<dir>/b/c` alone, which a rule for `<dir>/a*/c/secret` doesn't match, and this
+          walk below the link `<dir>/a` does; or as `<dir>/a/c` alone, which a rule for
+          `<dir>/b*/c/secret` doesn't match, and this walk below the reader's operand `<dir>` does
+        - A link's name is matched either way, as a link named `.env` is
         """
-        key = (absolute, _planned_links_key())
+        key = (absolute, follows_links, _planned_links_key())
         if key not in self.walks:
-            self.walks[key] = self._withheld_below_uncached(absolute)
+            self.walks[key] = self._withheld_below_uncached(absolute, follows_links=follows_links)
         return self.walks[key]
 
-    def _withheld_below_uncached(self, absolute: str) -> bool:
+    def _withheld_below_uncached(self, absolute: str, *, follows_links: bool) -> bool:
         start = self._run(_path_components(os.path.normpath(absolute)))[0]
         if not any(start) and not any(
             any(self._run(_path_components(real))[0]) for real in _resolutions(absolute)
@@ -6462,7 +6470,12 @@ class _ReadGrants:
                 if matched or real_matched:
                     return True
                 if (alive or real_alive) and (
-                    is_directory or (is_link and self._leads_into_a_grant(os.path.join(real, name)))
+                    is_directory
+                    or (
+                        follows_links
+                        and is_link
+                        and self._leads_into_a_grant(os.path.join(real, name))
+                    )
                 ):
                     spelled[os.path.join(directory, name)] = below
                     if not is_link:
@@ -7895,6 +7908,7 @@ class _ReadScope:
     __slots__ = (
         "backgrounds",
         "bases",
+        "follows_links",
         "git",
         "git_runs",
         "grants",
@@ -7926,6 +7940,10 @@ class _ReadScope:
         # Whether the scope is git's, under which a grant vouches only for a path whose
         # repository's config the scope holds without it: `_for_git`
         self.git = False
+        # Whether what reads a directory may read through a link below it, which a deny rule's
+        # walk below the directory then goes through: False for a reader that follows none,
+        # `_reader_scope`
+        self.follows_links = True
         self.bases = bases
         # The directories a program may run in: the session's working directory and each `cd`
         # target from it, and a directory below `UNREAD_VALUE` for a target `CDPATH` may
@@ -7979,10 +7997,33 @@ def _in_scope_unguarded(absolute: str, scope: _ReadScope) -> bool:
         any(_is_under(normal, root) and _is_under(resolved, root) for root in scope.roots)
         or (
             (not scope.git or _git_config_trusted(resolved, scope))
-            and _scope_grants(scope).cover(absolute, resolved)
+            and _scope_grants(scope).cover(absolute, resolved, follows_links=scope.follows_links)
         )
         for resolved in resolutions
     )
+
+
+def _following(scope: _ReadScope, *, follows: bool) -> _ReadScope:
+    """``scope``, for what reads a directory and follows the links below it, or doesn't."""
+    if scope.follows_links == follows:
+        return scope
+    other = copy.copy(scope)
+    other.follows_links = follows
+    return other
+
+
+def _reader_scope(program: str, args: list[str], scope: _ReadScope) -> _ReadScope:
+    """``scope``, for the reader ``program`` given ``args``: `_ReadScope.follows_links`.
+
+    A reader reads through a link below a directory operand only where `LINK_FOLLOWERS` lists it
+    and `_follow_depth` says it follows: `grep -r`, `ls -R` and `du` read none, and `cat` or
+    `stat` of a directory reads nothing below it. The links a follower follows are each checked
+    on their own besides, `_followed_links`, but the walk that finds them lists a directory once,
+    by the first path it reaches it by, so its operands are walked through the links too: see
+    `_ReadGrants._withheld_below`.
+    """
+    follows = program in LINK_FOLLOWERS and _follow_depth(program, args) is not None
+    return _following(scope, follows=follows)
 
 
 def _for_git(scope: _ReadScope) -> _ReadScope:
@@ -8137,6 +8178,7 @@ def _reading_scope_problem(text: str, path: str, scope: _ReadScope, *, token: st
     ]
     for spelled, picked in fields:
         candidate = _expand_home(_plain(spelled), tilde=False)
+        measured = scope
         if picked or _globbed(token, candidate):
             if _glob_may_climb(candidate):
                 return f"a glob that may climb out of its directory: {candidate}"
@@ -8146,8 +8188,12 @@ def _reading_scope_problem(text: str, path: str, scope: _ReadScope, *, token: st
             for match in matches:
                 if not _in_scope(match, scope):
                     return f"outside the working directories: {candidate} matches {match}"
+            # One that matches at any depth matches through a link, as zsh's `***` does, so what
+            # it reaches is read as a reader that follows links reads it, whatever the reader
+            if GLOB_AT_ANY_DEPTH.search(pattern):
+                measured = _following(scope, follows=True)
             for link, _ in links:
-                if not _in_scope(link, scope):
+                if not _in_scope(link, measured):
                     return f"outside the working directories: {candidate} reaches the link {link}"
             # And the directory the glob runs in, which a match is below
             candidate = _literal_directory(pattern)
@@ -8157,7 +8203,7 @@ def _reading_scope_problem(text: str, path: str, scope: _ReadScope, *, token: st
             else [os.path.join(base, candidate) for base in scope.bases]
         )
         for absolute in absolutes:
-            if not _in_scope(absolute, scope):
+            if not _in_scope(absolute, measured):
                 return f"outside the working directories: {candidate}"
     return None
 
