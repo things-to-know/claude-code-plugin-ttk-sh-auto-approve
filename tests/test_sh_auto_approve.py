@@ -4004,6 +4004,7 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
         for command in (
             "echo 'import os' > {}/harness.py",
             "wc -l AGENTS.md >> {}/out.txt",
+            "grep -c x README.md 2> {}/err.txt",
             "cat {}/notes.txt",
             "wc -l < {}/notes.txt",
             "grep -rn token {}",
@@ -4074,6 +4075,32 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
                 with with_scratchpad_dir(directory):
                     self.assert_refused(command, "the shell reads another path")
 
+    def test_a_write_of_another_descriptor_into_the_scratch_directory(self):
+        """#94: a `2>` writes the file a `>` does, from stderr, so it is approved into this
+        session's scratchpad and stops where the `>` does: `..` out of it and another session's,
+        each beside its approval. A link out of it is `RefusesAScratchPathThroughALinkOut`'s.
+        The descriptor is a single digit, a word of its own: zsh's manual takes a redirection
+        "preceded by a digit" to name that descriptor, so `10>` is the argument `10` and a `>`,
+        and `x2>` is the word `x2` to both shells, an argument this module would lose. `exec 3>`
+        opens the file for the shell: the write is contained, and `exec` is left to the rules."""
+        for approved, refused in (
+            (
+                f"grep -c x README.md 2> {SCRATCH}/e",
+                f"grep -c x README.md 2> {SCRATCH}/../e",
+            ),
+            (
+                f"grep -c x README.md > {SCRATCH}/o 2> {SCRATCH}/e",
+                f"grep -c x README.md > {SCRATCH}/o 2> {OTHER_SCRATCH}/e",
+            ),
+            (f"grep -c x README.md 2>> {SCRATCH}/e", f"grep -c x README.md 2>> {SCRATCH}x/e"),
+            (f"grep -c x README.md 2>{SCRATCH}/e", f"grep -c x README.md 10>{SCRATCH}/e"),
+            (f"echo x 1> {SCRATCH}/e", f"echo x2> {SCRATCH}/e"),
+        ):
+            with self.subTest(approved=approved):
+                self.assert_allowed(approved, "a write into this session's scratchpad")
+                self.assert_refused_outright(refused, "a write it can't place there")
+        self.assert_no_opinion(f"exec 3> {SCRATCH}/out.txt", "`exec`, a program it doesn't read")
+
     def test_a_scratch_path_the_module_cannot_resolve(self):
         """The observed session builds the path into a variable and writes through it.
         `$S` is a word this module never read, so `> "$S/out"` is a write to an unknown
@@ -4138,7 +4165,6 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
         for command in (
             f"wc -l AGENTS.md >| {SCRATCH}/out.txt",
             f"cat <> {SCRATCH}/out.txt",
-            f"exec 3> {SCRATCH}/out.txt",
             f"cat 2< {SCRATCH}/out.txt",
             "cat <<EOF",
             "cat <<< hi",
@@ -8934,6 +8960,8 @@ class RefusesAScratchPathThroughALinkOut(Verdicts, unittest.TestCase):
         "wc -l < {}/f",
         "wc -l AGENTS.md > {}/f",
         "wc -l AGENTS.md >> {}/f",
+        "wc -l AGENTS.md 2> {}/f",
+        "wc -l AGENTS.md 2>> {}/f",
     )
 
     @contextlib.contextmanager
