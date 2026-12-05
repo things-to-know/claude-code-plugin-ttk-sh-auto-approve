@@ -99,6 +99,12 @@ insists on its own filename, symlink to this file rather than copying it.
   - A reader that follows links while it recurses, such as `grep -R`, reads where they lead
     - Both layers walk its directory operands for links (`LINK_FOLLOWERS`), every entry,
       ignore files or not
+      - And one attached to its flag, as diff's `--from-file=<dir>`, cut where the read scope
+        cuts it
+        - Only for a flag the reader's table lists as taking a file: a value attached to another,
+          as `--color=always`, names nothing it reads
+        - At a cost: a file flag the shell rewrites, as `'--from-file=<dir>'`, can't be cut there,
+          and is refused outright
     - Past `MAX_WALKED_ENTRIES` the command is refused outright, under any rule
     - Behind `xargs`, `find -exec` or `parallel`, no word names what it reads: refused outright
     - An operand below a value the hook didn't read isn't walked: the residual of `grep -r x "$d"`
@@ -285,9 +291,21 @@ insists on its own filename, symlink to this file rather than copying it.
       - Past `MAX_WALKED_ENTRIES` entries, it is withheld
       - Through the walk a reader that follows links walks (`_walk_directories`)
         - Below a link, as below a directory, only where a rule can still match there
-        - There for every reader, wherever the link leads: under a rule such as `Read(//**/.env)`,
-          a link to a large tree withholds the directory, a cost the README's "`Read()` rules"
-          section names
+        - And only where it leads to a directory in a grant (`_leads_into_a_grant`), #136
+          - A reader that doesn't follow links reads nothing through one
+          - One that does is refused a link out of its grant (`_followed_links`), unless a root
+            holds both the link and where it leads, whose reads no rule withholds
+          - Into any grant, not only one that holds the link: with grants for `<dir>` and
+            `<dir>/b`, and `<dir>/b` a link out of `<dir>`, a link below it into `<dir>` is read
+            as a path below `<dir>`, which the grant for `<dir>` takes
+        - Below a link into a grant, for every reader: the walk for the links a reader follows
+          lists a directory once, by the first path it reaches it by
+          - So in `grep -R x <dir> <dir>/b`, where `<dir>/a` is a link to `<dir>/b` and
+            `<dir>/b/c` one to `<dir>/d`, it places `c` as `<dir>/b/c` alone, and misses a rule
+            for `<dir>/a*/c/secret`, which this walk matches
+          - At a cost: under a rule such as `Read(//**/.env)`, a link to a large tree in a grant
+            withholds the directory from `ls` and `grep -r` too, a cost the README's "`Read()`
+            rules" section names
       - From where the path leads, a link before the `..` after it
       - Not at all where no rule can match below the directory
   - Nothing is granted while a settings file the hook reads can't be read

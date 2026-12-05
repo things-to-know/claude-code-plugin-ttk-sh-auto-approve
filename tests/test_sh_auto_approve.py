@@ -5558,7 +5558,9 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
 
     def test_an_attached_path_that_cannot_be_cut_from_its_flag(self):
         """The path is checked as the token after the flag, so the flag has to be written
-        out. Quoted together with its path, it is not split, and a rule decides."""
+        out. Quoted together with its path, it is not split, and a rule decides: for a file flag
+        of a reader that follows links, as diff's `--from-file`,
+        `RefusesALinkARecursiveReadFollows` refuses it outright, a directory it can't walk."""
         self.assert_refused("diff '--from-file=AGENTS.md' README.md", "flag and path in one quote")
         self.assert_allowed("diff --from-file='AGENTS.md' README.md", "only the path quoted")
         self.assert_refused("diff --from-file=~/notes.md AGENTS.md", "the home directory")
@@ -6946,13 +6948,14 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                         self.assert_no_opinion(made.format("l", "l"), "it reads l/secret")
 
     def test_a_walk_through_links(self):
-        """The walk below a directory goes through a link as a reader that follows links does,
-        where a rule can still match below it, as for a directory. Under a rule that matches at
-        any depth, a link into a directory a pattern names withholds the directory it is in, for
-        `grep -r` too, which wouldn't follow it. Under `/sub` alone, nothing can match below `x`,
-        so `grep -r` reads it, and `grep -R` stops at the link it follows, whose target is checked
-        on its own. A directory reached again with the same states, as through a link back up, is
-        listed once, so a loop costs nothing."""
+        """The walk below a directory goes through a link into a granted directory as a reader
+        that follows links does, where a rule can still match below it, as for a directory.
+        Under a rule that matches at any depth, a link into a directory a pattern names withholds
+        the directory it is in, for `grep -r` too, which wouldn't follow it: the cost of reading
+        each spelling `grep -R` reads, `test_a_walk_through_two_links_into_the_grant`. Under
+        `/sub` alone, nothing can match below `x`, so `grep -r` reads it, and `grep -R` stops at
+        the link it follows, whose target is checked on its own. A directory reached again with
+        the same states, as through a link back up, is listed once, so a loop costs nothing."""
         with read_layout() as root:
             other = root / "tmp" / "other"
             (other / "sub").mkdir()
@@ -6974,6 +6977,148 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                 for command in (f"grep -r y {other}/x", f"grep -R y {other}/x"):
                     with self.subTest(command=command):
                         self.assert_no_opinion(command, "x/l leads to sub")
+
+    def test_a_walk_stops_at_a_link_out_of_the_grants(self):
+        """#136: the walk goes below a link only where it leads into a granted directory, so a
+        link out of them, to a large tree such as `/usr`, or to what a rule names, no longer
+        withholds the directory it is in from `ls` and `grep -r`, which read nothing through it.
+        A read through the link reads out of the grant, which is out of scope, and one into a
+        credential store is refused outright; the walk for the links `grep -R` follows still
+        stops past `MAX_WALKED_ENTRIES` entries, and so does diff's, of a directory attached to
+        its flag too. A link an `ln` in the command makes is read as one on the disk."""
+        with read_layout() as root:
+            x = root / "tmp" / "other" / "x"
+            x.mkdir()
+            (x / "a.txt").write_text("x\n")
+            y = root / "tmp" / "other" / "y"
+            y.mkdir()
+            elsewhere = root / "elsewhere"
+            elsewhere.mkdir()
+            for index in range(4):
+                (elsewhere / f"f{index}").write_text("x\n")
+            (elsewhere / ".env").write_text("TOKEN=x\n")
+            ssh = root / "home" / ".ssh"
+            ssh.mkdir()
+            (ssh / "id_rsa").write_text("PRIVATE\n")
+            readers = (f"ls {x}", f"grep -r y {x}")
+            diffs = (f"diff -rN --from-file={x} {y}", f"diff -rN --to-file={x} {y}")
+            grant = read_rule(root / "tmp" / "other", "/**")
+            with operator_rules(allow=[grant], deny=["Read(//**/.env)", "Read(//**/id_rsa)"]):
+                with unittest.mock.patch.object(hook, "MAX_WALKED_ENTRIES", 3):
+                    for command in (*readers, f"grep -R y {x}", *diffs):
+                        with self.subTest(command=command, link=None):
+                            self.assert_allowed(command, "the control: no link")
+                    (x / "sys").symlink_to(elsewhere)
+                    for command in (*readers, f"cat {x}/a.txt"):
+                        with self.subTest(command=command, link="sys"):
+                            self.assert_allowed(command, "it reads nothing through x/sys")
+                    self.assert_refused_outright(f"grep -R y {x}", "it walks x/sys past 3 entries")
+                for command in (
+                    f"grep -R y {x}",
+                    *diffs,
+                    f"diff -r --from-file {x} {y}",
+                    f"grep -r y {x}/sys",
+                    f"ls {x}/sys",
+                    f"cat {x}/sys/.env",
+                ):
+                    with self.subTest(command=command, link="sys"):
+                        self.assert_no_opinion(command, "it reads through x/sys, out of the grant")
+                (x / "sys").unlink()
+                (x / "k").symlink_to(ssh)
+                for command in readers:
+                    with self.subTest(command=command, link="k"):
+                        self.assert_allowed(command, "it reads nothing through x/k")
+                for command in (
+                    f"grep -R y {x}",
+                    *diffs,
+                    f"grep -r y {x}/k",
+                    f"cat {x}/k/id_rsa",
+                ):
+                    with self.subTest(command=command, link="k"):
+                        self.assert_refused_outright(command, "it reads the store through x/k")
+                (x / "k").unlink()
+                # A link to the directory that holds the store, which no word of a read through
+                # it names
+                (x / "h").symlink_to(root / "home")
+                for command in readers:
+                    with self.subTest(command=command, link="h"):
+                        self.assert_allowed(command, "it reads nothing through x/h")
+                self.assert_no_opinion(f"grep -r y {x}/h", "it reads ~, out of the grant")
+                for command in (f"grep -R y {x}", *diffs):
+                    with self.subTest(command=command, link="h"):
+                        self.assert_refused_outright(command, "it reads ~/.ssh through x/h")
+                (x / "h").unlink()
+            with operator_rules(allow=[grant, "Bash(ln *)"], deny=["Read(//**/.env)"]):
+                made = f"ln -s {elsewhere} {x}/m && {{}}"
+                for command in readers:
+                    with self.subTest(command=command, link="m"):
+                        self.assert_allowed(made.format(command), "the ln's x/m leads out")
+                self.assert_no_opinion(made.format(f"grep -R y {x}"), "it follows x/m")
+
+    def test_a_walk_through_two_links_into_the_grant(self):
+        """#136: below a link into a granted directory, the walk reads each spelling a reader
+        that follows links reads, which the check of each link it follows doesn't: that walk
+        lists a directory once, by the first path it reaches it by. With `n/a` a link to `n/b`
+        and `n/b/c` one to `n/d`, a rule for `n/a*/c/secret` matches `n/a/c/secret` alone, which
+        `grep -R y n n/b` reads, while the walk for its links reaches `n/b` first, from its last
+        operand, and so `c` as `n/b/c`."""
+        with read_layout() as root:
+            n = root / "tmp" / "other" / "n"
+            for name in ("b", "d"):
+                (n / name).mkdir(parents=True)
+            (n / "d" / "secret").write_text("x\n")
+            (n / "a").symlink_to("b")
+            (n / "b" / "c").symlink_to("../d")
+            grant = read_rule(root / "tmp" / "other", "/**")
+            with operator_rules(allow=[grant], deny=[read_rule(n, "/a*/c/secret")]):
+                for command in (f"cat {n}/b/c/secret", f"grep -R y {n}/b", f"ls -LR {n}/b"):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the control: a spelling the rule misses")
+                for command in (
+                    f"cat {n}/a/c/secret",
+                    f"grep -R y {n} {n}/b",
+                    f"grep -R y {n}",
+                    f"ls -LR {n} {n}/b",
+                    f"find -L {n} {n}/b",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_no_opinion(command, "it reads n/a/c/secret")
+
+    def test_a_walk_through_a_link_from_one_grant_into_another(self):
+        """#136: a link leads into a grant wherever it is, which the read scope's `cover` takes
+        where a grant names the path the link is read by: with grants for `a` and for `a/b`, a
+        link to `z`, `z/inner/c` leads to `a/q`, and `grep -R y a/b/inner a/b` reads it as
+        `a/b/b3/c`, through `z/b3`, which a rule for `a/b/b3*/c/secret` names. A walk that went
+        below a link only where one grant holds both it and where it leads would stop at
+        `z/inner/c`, and the walk for the links `grep -R` follows lists `z/inner` once, by the
+        first path it reaches it by, which can be `a/b/inner`: then it checks `c` only as
+        `a/b/inner/c`."""
+        with read_layout() as root:
+            a, z = root / "tmp" / "other" / "a", root / "tmp" / "other" / "z"
+            (a / "q").mkdir(parents=True)
+            (a / "q" / "secret").write_text("y\n")
+            (z / "inner").mkdir(parents=True)
+            (a / "b").symlink_to(z)
+            (z / "b3").symlink_to(z / "inner")
+            (z / "inner" / "c").symlink_to(a / "q")
+            grants = [read_rule(a, "/**"), read_rule(a / "b", "/**")]
+            with operator_rules(allow=grants, deny=[read_rule(a / "b", "/b3*/c/secret")]):
+                for command in (
+                    f"cat {a}/b/inner/c/secret",
+                    f"grep -R y {a}/b/inner",
+                    f"ls {a}/b/inner",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the control: a spelling the rule misses")
+                for command in (
+                    f"cat {a}/b/b3/c/secret",
+                    f"grep -R y {a}/b/inner {a}/b",
+                    # The cost, recorded: neither reads through `c`
+                    f"grep -r y {a}/b",
+                    f"ls {a}/b",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_no_opinion(command, "a/b/b3/c/secret is below a/b")
 
     def test_a_walk_from_a_dot_dot_after_a_link(self):
         """`<link>/..` is the directory above where the link leads, as the kernel resolves it,
@@ -7361,6 +7506,47 @@ class RefusesALinkARecursiveReadFollows(Verdicts, unittest.TestCase):
             self.assert_refused_outright("ln -s ~ d1/j && grep -R PRIVATE d1", "reads ~/.ssh")
             self.assert_allowed("ln -s d1 j && grep -R one j", "the control")
             self.assert_refused_outright("ln -s src j && grep -R PRIVATE j", "src/lib2 leads out")
+
+    def test_a_directory_attached_to_its_flag(self):
+        """diff's `--from-file=<dir>` and `--to-file=<dir>` read the directory as a word of its
+        own does, and weren't walked: `diff -rN --from-file=src d1` printed `src/lib2/id_rsa`. The
+        directory is now cut where `_check_read_scope` cuts it, and is walked; `d3/s` leads to
+        `~/.ssh/id_rsa`. A value attached to a flag is no operand of the reader's own, so grep
+        still reads `.` beside `--file=<patterns>`."""
+        with self._project() as (project, home):
+            (project / "d3").mkdir()
+            (project / "d3" / "s").symlink_to(home / ".ssh" / "id_rsa")
+            for refused, control in (
+                ("diff -rN --from-file=src d1", "diff -rN --from-file=d1 src/lib"),
+                ("diff -rN --to-file=src d1", "diff -rN --to-file=d1 src/lib"),
+                ("diff -rN --from-file='src' d1", "diff -rN --from-file='d1' src/lib"),
+                (
+                    "diff -rN --from-file=~/a/b/proj/src d1",
+                    "diff -rN --from-file=~/a/b/proj/d1 src/lib",
+                ),
+                ("diff -N --from-file=d3 d1", "diff -N --from-file=d1 src/lib"),
+                ("grep -R PRIVATE --file=README.md", "grep -R PRIVATE --file=README.md d1"),
+            ):
+                with self.subTest(refused=refused):
+                    self.assert_refused_outright(refused, "reads ~/.ssh through a link")
+                    self.assert_allowed(control, "follows no link to it")
+            with operator_rules(allow=["Bash(diff *)"]):
+                self.assert_refused("diff -rN --from-file=src d1", "the rule approves it")
+                self.assert_allowed("diff -rN --from-file=d1 src/lib", "the rule approves it")
+                # The cost: a flag the shell rewrites, which can't be cut where the text is, is
+                # refused outright, wherever the directory leads
+                self.assert_refused("diff -rN '--from-file=d1' src/lib", "can't be cut")
+                self.assert_allowed("diff -rN --no-dereference '--from-file=d1' src/lib")
+                # Only a flag the table lists as taking a file: a value attached to another
+                # names nothing diff reads, and is left to the read scope, as before
+                for command in (
+                    "diff -rN '--color=always' d1 src/lib",
+                    "diff '--tabsize=8' d1 src/lib",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the rule approves it")
+                self.assert_refused("diff -rN '--color=always' src d1", "it reads ~/.ssh")
+            self.assert_no_opinion("diff -rN '--color=always' d1 src/lib", "the read scope's")
 
     def test_an_operand_the_shell_builds(self):
         """A value the command sets, and a wildcard's matches, are walked. One this module
