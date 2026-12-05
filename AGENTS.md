@@ -79,6 +79,30 @@ insists on its own filename, symlink to this file rather than copying it.
     - The system's config, the user's and the environment's are the operator's own, and so is a
       hooks directory they name by an absolute path
       - A relative one names a directory of each repository, which decides what it holds
+    - In a command that writes into the scratchpad, git is no opinion where it may find its
+      repository there: where it runs there, or through a `.git` that leads there
+      (`_check_git_beside_a_scratch_write`)
+      - git reads its repository when it runs, after a write the command makes first: with
+        `.git/objects` and `.git/refs` there, a redirection of `.git/HEAD` and of a `.git/config`
+        that sets `core.fsmonitor` made git 2.43.0 run the program on a `git status`
+      - Through any directory git may take for a git directory, from where it runs up to `/`,
+        valid now or not (`_git_directory_into_scratch`)
+        - git skips one that isn't valid yet and reports the repository above it, which the
+          write can then make valid: a `commondir` into the scratchpad, whose `objects` and
+          `refs` a `mkdir` there makes
+        - Its `.git`, a `gitdir:` that file names, the directory itself as a bare repository, and
+          their `HEAD`, `objects`, `refs`, `config` and `commondir`, by text and through links
+        - A `.git` file and a `commondir` read as git reads them (`_git_file_as_git_reads`): the
+          whole file, less its trailing line endings, up to a NUL, a leading space included
+          - One past `GIT_FILE_SIZE_CAP`, or not a regular file, is no opinion
+      - And where the repository's config sets `include.path`, wherever it points: git lists
+        the keys of a file an include names only once the file is there, and reads it when it
+        runs, after the write
+        - At a cost: an include out of the scratchpad is no opinion beside such a write too
+      - Wherever the write stands, as `_PLANNED_LINKS` for a link: a loop can run git after it
+        - The command is read again only where git was asked before the write was read
+          (`_GIT_ASKED_UNWRITTEN`): a redirection is read before any segment
+      - At a cost: `git -C <scratchpad>/<worktree> log -1 > <scratchpad>/x` is no opinion
     - A directory the command may run in that isn't there is no opinion: git can't be asked
       there, and a program before git in the command may make it, as `tar x` under a rule
       - At a cost: the directories are an over-approximation, so a `cd` target the shell never
@@ -93,7 +117,8 @@ insists on its own filename, symlink to this file rather than copying it.
       (#206)
       - So the check decides what Claude Code would prompt for, such as `git -C <dir> status`,
         and what the hook approves by an operator's rule beside its own reads
-    - Known gap: a directory `CDPATH` may take a `cd` to, where git isn't asked (#118)
+    - A directory `CDPATH` may take a `cd` to is no opinion, as for every program: see Shell
+      below (#118)
     - `gh` isn't held to it: the git commands gh 2.104.0 ran to find its repository started
       neither a `core.fsmonitor` nor a `post-index-change`
   - A reader that follows links while it recurses, such as `grep -R`, reads where they lead
@@ -173,6 +198,19 @@ insists on its own filename, symlink to this file rather than copying it.
     - What comes in is the page, into Claude's context
       - The README says what to leave out of the list
     - Only the project's settings files widen it, through the list; see `curl` below
+  - Some approvals write, each only into the session's scratchpad: a redirection there, such as
+    `>`, `>>` or `2>`, and `mkdir` and `touch` (`_check_scratch_write`)
+    - Each path written resolves there through each link, as a read's does
+      (`_resolves_into_scratch`)
+    - A write there can build a repository that git then runs in: see git above
+      (`_check_git_beside_a_scratch_write`)
+    - `mkdir` and `touch` are read flag by flag; any other form is no opinion, so an operator's
+      rule still decides it
+      - Not `mkdir -m`, `touch -h`, or a `..` in a path: `mkdir -p` makes each directory along
+        the path as written
+      - Nor `mkdir` where the scratchpad isn't a directory on disk: `mkdir -p` would make the
+        tree above it too, which a cleanup of the temporary directory may have removed, with the
+        mode the umask leaves rather than the private one Claude Code made
 - **Shell**:
   - The `Bash` tool runs bash or zsh: the user's `$SHELL` when it is one of them, or the one
     `CLAUDE_CODE_SHELL` names. Every rule has to hold under both grammars.
@@ -184,6 +222,16 @@ insists on its own filename, symlink to this file rather than copying it.
       - A value the two shells store differently, as `x=~"/y"`, is not read
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
+  - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or
+    `../`, leaves every program in the command to the rules, wherever it stands (#118)
+    - A startup file the hook can't read may set `CDPATH`: with a `sub` in both, bash 5.2.37
+      took `CDPATH`'s
+    - The read scope places it below `UNREAD_VALUE` (`_cdpath_redirects`), as for `cd "$d"`
+    - At a cost: `cd docs && ls` is no opinion, where `cd ./docs && ls` is approved
+      - And `cd docs && wc -l < f` is refused outright, under any rule, as an input redirection
+        after `pushd "$d"` is
+    - And for a word `cd` that is no command, which `_directory_targets` reads as a move too, as
+      in `grep -w cd README.md`
 - **Fail closed.** Print nothing unless the command is proven read-only. On
   any error, exit 0 with no output. Never exit 2: that blocks the call instead
   of handing it to the user. A crash or timeout also falls back to the normal
