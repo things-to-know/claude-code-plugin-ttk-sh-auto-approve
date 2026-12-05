@@ -317,6 +317,24 @@ SAFE_REDIRECTS = re.compile(
 # character class or the lookbehind and stays punctuation for `_segments` to refuse.
 FILE_INPUT_REDIRECT = re.compile(r"(?<![^\s;|&(])<\s*([^\s;|&()<>]+)(?=[\s;|&)]|$)")
 
+# A redirection the two above leave in place whose target uses a variable, as in `> "$s/x"` and
+# `< $f`, in the shapes they match: `_classify_with` reads its target once it knows the values
+# the command binds (#128), and refuses the command outright where it can't place it. Until then,
+# `REDIRECTION_MARK` and its index in the command's list of them stand in its place, a word of
+# their own: `_unsettled_names` reads the target as a word that uses its names where it stands.
+SPLICED_REDIRECTION = re.compile(
+    r"(?<![^\s;|&(])(?P<operator>&?>>?|<)\s*(?P<target>[^\s;|&()<>]+)(?=[\s;|&)]|$)"
+)
+REDIRECTION_MARK = "\x06"
+REDIRECTION_WORD = re.compile(r"\x06(\d+)\x06")
+
+# What a spliced redirection's target may hold, in its text and in each value it splices: no
+# character either shell splits a word at, matches against the directory or expands, under any
+# option a startup file can set, such as `GLOB_SUBST`, which matches a value's `*` and expands its
+# `~` and a leading `=`. And no `:`, which zsh reads after an unbraced name as a modifier: `$s:h`
+# is the directory that holds `$s`.
+SPLICED_TARGET_TEXT = re.compile(r"[A-Za-z0-9._@%+,/-]*")
+
 # A socket the shell opens itself, with no program involved. `cat /dev/tcp/h/p` is egress
 # spelled as a read, so the path is refused wherever it appears rather than per-program.
 NETWORK_DEVICE = re.compile(r"/dev/(?:tcp|udp)/")
@@ -9335,6 +9353,20 @@ def _scratch_redirect() -> re.Pattern[str] | None:
     return re.compile(r"(?<![^\s;|&(])&?>>?\s*(?P<target>" + path + r")(?=[\s;|&)]|$)")
 
 
+def _writes_into_scratch(path: str) -> bool:
+    """Whether a redirection that writes ``path`` writes into this session's scratch directory.
+
+    By the rules `_scratch_redirect` holds a target written out to: its text is one
+    `SCRATCH_COMPONENT` or more below the directory, and it stays there through each link.
+    """
+    directory = _scratch_directory()
+    return (
+        directory is not None
+        and re.fullmatch(directory + SCRATCH_COMPONENT + "+", path) is not None
+        and _resolves_into_scratch(path)
+    )
+
+
 def _resolves_into_scratch(path: str) -> bool:
     """Whether ``path`` is under this session's scratch directory once each link is resolved.
 
@@ -9702,6 +9734,82 @@ def _check_input_targets(targets: list[str], scope: _ReadScope) -> None:
                 raise NotReadOnly(f"< reads outside the working directories: {target}")
 
 
+def _spliced_targets(
+    target: str, parts: list[tuple[str, str]], values: dict[str, list[str] | None]
+) -> list[str] | None:
+    """Each path a spliced redirection's ``target`` can be, its names' values put in, or None.
+
+    ``target`` is the reduced word after the operator, its unquoted text and double-quoted spans
+    read alike: each expansion has to be a plain `$name` or `${name}`, whose values ``values``
+    holds, as `_classify_with` reads them once `_unsettled_names` has dropped those the shell may
+    not hold where the word uses them. The text and each value have to be `SPLICED_TARGET_TEXT`,
+    and each value not empty, so the shells read the word as the one path each combination
+    spells: neither splits nor matches it, which bash does for an unquoted `$s` where a value
+    asks for it. None for any other word, as `"$s"'/x'`, `${s%/}/x`, `$s*` and `$1/x`, and past
+    `MAX_WORD_SHAPES` combinations.
+    """
+    pieces: list[str] = []
+    index = 0
+    for match in PLACEHOLDER.finditer(target):
+        pieces.append(target[index : match.start()])
+        kind, text = parts[int(match.group(1))]
+        if kind != DOUBLE_QUOTED or isinstance(text, _EscapedDollar):
+            return None
+        pieces.append(text)
+        index = match.end()
+    pieces.append(target[index:])
+    paths = [""]
+    for piece in pieces:
+        start = 0
+        for match in TEXT_EXPANSION.finditer(piece):
+            name = match.group(1) or match.group(2)
+            choices = values.get(name) if name else None
+            text = piece[start : match.start()]
+            if (
+                not choices
+                or not SPLICED_TARGET_TEXT.fullmatch(text)
+                or not all(choice and SPLICED_TARGET_TEXT.fullmatch(choice) for choice in choices)
+            ):
+                return None
+            paths = [path + text + choice for path in paths for choice in choices]
+            if len(paths) > MAX_WORD_SHAPES:
+                return None
+            start = match.end()
+        if not SPLICED_TARGET_TEXT.fullmatch(piece[start:]):
+            return None
+        paths = [path + piece[start:] for path in paths]
+    return paths
+
+
+def _check_spliced_redirections(
+    redirections: list[tuple[str, str]],
+    parts: list[tuple[str, str]],
+    values: dict[str, list[str] | None],
+    scope: _ReadScope,
+) -> None:
+    """Refuse the command where a spliced redirection's target is no path it approves written out.
+
+    Each path `_spliced_targets` reads the target as is held to the rule for the path written
+    out: a `<` reads it where `_input_target` and `_check_input_targets` would let it, and any
+    other operator writes it where `_scratch_redirect` would. Refused outright, as such a
+    redirection was where it stood: a rule matches the command with the redirection stripped.
+    """
+    for operator, target in redirections:
+        paths = _spliced_targets(target, parts, values)
+        if paths is None:
+            raise NotReadOnly(
+                f"a redirection's target this module cannot read: {operator} "
+                f"{_expand(target, parts)}"
+            )
+        for path in paths:
+            if operator == "<":
+                if _input_target(path, []) is None:
+                    raise NotReadOnly(f"< reads a socket, or a relative path with `..`: {path}")
+                _check_input_targets([path], scope)
+            elif not _writes_into_scratch(path):
+                raise NotReadOnly(f"{operator} writes outside this session's scratchpad: {path}")
+
+
 # How many times `_classify` reads a command again for the links it found it makes
 MAX_LINK_PASSES = 3
 
@@ -9751,9 +9859,11 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
 
     # Bash ends a string at a NUL byte, so a command containing one is a different command
     # to bash than to this module; and no path containing one can be resolved to check it.
-    # `UNREAD_VALUE`, `PICKED` and `GLOB_LITERAL` have to be unforgeable for the words read with
-    # them to mean anything.
-    if any(byte in command for byte in ("\x00", UNREAD_VALUE, PICKED, GLOB_LITERAL)):
+    # `UNREAD_VALUE`, `PICKED`, `GLOB_LITERAL` and `REDIRECTION_MARK` have to be unforgeable for
+    # the words read with them to mean anything.
+    if any(
+        byte in command for byte in ("\x00", UNREAD_VALUE, PICKED, GLOB_LITERAL, REDIRECTION_MARK)
+    ):
         raise NotReadOnly("NUL or reserved control byte in command")
 
     # See `TERMINAL_CONTROL_BYTE`; the spelled forms are read in `_check_command`.
@@ -9827,10 +9937,21 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
 
     stripped = FILE_INPUT_REDIRECT.sub(strip_input, stripped)
 
+    # Each operator and target of a redirection whose target uses a variable: `SPLICED_REDIRECTION`
+    redirections: list[tuple[str, str]] = []
+
+    def mark_redirection(match: re.Match) -> str:
+        if not _has_bare_variable(match["target"], parts):
+            return match.group(0)
+        redirections.append((match["operator"], match["target"]))
+        return f" {REDIRECTION_MARK}{len(redirections) - 1}{REDIRECTION_MARK} "
+
+    stripped = SPLICED_REDIRECTION.sub(mark_redirection, stripped)
+
     # A newline separates commands exactly as `;` does, but shlex counts it as
     # whitespace and glues `ls\nrm` into one word, so the split happens here. A newline
     # inside a quoted string is in the table by now, so it no longer reaches this.
-    segments: list[list[str]] = []
+    marked: list[list[str]] = []
     # The separator before and after each segment, for `_unsettled_names`
     separators: list[tuple[str, str]] = []
     carried = "\n"
@@ -9841,13 +9962,28 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
         tokens = _tokenize(line)
         # A `&` token is the separator: `&&`, `|&` and a redirection's `&` are tokens of their own
         backgrounds = backgrounds or "&" in tokens
-        segments.extend(_segments(tokens))
+        marked.extend(_segments(tokens))
         line_separators, carried = _segment_separators(tokens, carried)
         separators.extend(line_separators)
+    if len(separators) != len(marked):
+        raise NotReadOnly("segments this module could not place in the command")
+    # A spliced redirection is no word of its command, which every reader below takes as if it
+    # were spelled out and stripped. `_unsettled_names` alone reads its target, as a word that
+    # uses each name it expands, in the segment where it stands: with `echo x > $s/f; s=d`, `$s`
+    # is the value `s` had before.
+    segments = [
+        words
+        for segment in marked
+        if (words := [word for word in segment if not REDIRECTION_WORD.fullmatch(word)])
+    ]
     if not segments:
         raise NotReadOnly("no command")
-    if len(separators) != len(segments):
-        raise NotReadOnly("segments this module could not place in the command")
+
+    def used_word(word: str) -> str:
+        found = REDIRECTION_WORD.fullmatch(word)
+        return redirections[int(found.group(1))][1] if found else word
+
+    used_segments = [[used_word(word) for word in segment] for segment in marked]
 
     allow, deny = _operator_rules(settings)
 
@@ -9878,7 +10014,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     # holds one that keeps a tilde too, which `splice_vars` leaves out and a `"$name"` reads.
     read = {name for name, values in known_values.items() if values is not None}
     unsettled = _unsettled_names(
-        segments, separators, parts, read | set(assigned) | set(loop_values)
+        used_segments, separators, parts, read | set(assigned) | set(loop_values)
     )
     for name in unsettled:
         known_values[name] = None
@@ -9961,6 +10097,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
         grants=None,
     )
     _check_input_targets(input_targets, scope)
+    _check_spliced_redirections(redirections, parts, known_values, scope)
 
     # A substitution runs a command wherever it sits, so each body is classified by these
     # same rules before the word it produces is looked at, in this command's shell state.
