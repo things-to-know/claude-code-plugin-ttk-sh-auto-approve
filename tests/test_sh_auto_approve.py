@@ -1696,8 +1696,8 @@ class ReadsTheRemotesARepositoryConfigures(Verdicts, unittest.TestCase):
         a repository `sub` whose `origin` is the session's repository, by path; in layout 2 the
         project is the repository. In both, `cd sub && git ls-remote origin` is no opinion, and
         `cd ./sub`, never looked up in `CDPATH`, is the control. A `cd` counts wherever it
-        stands, after git too, as it does for the read scope. The read scope doesn't place such a
-        target, so `cd sub && git log -1` is approved: the gap #118 records."""
+        stands, after git too, as it does for the read scope. The read scope places such a target
+        below `UNREAD_VALUE` as well, so `cd sub && git log -1` is no opinion too (#118)."""
         with remotes_configured(self.ORIGIN, nested=True) as repository:
             (repository / "sub").mkdir()
             parent = repository.parent
@@ -1713,13 +1713,12 @@ class ReadsTheRemotesARepositoryConfigures(Verdicts, unittest.TestCase):
                     ) as run:
                         # The reason names `CDPATH`, and the spelling it never redirects
                         with self.assertRaisesRegex(
-                            hook.NoOpinion, r"CDPATH.*: \$CDPATH/sub; .* \./<dir> "
+                            hook.NoOpinion, r": \$CDPATH/sub, where CDPATH .* \./<dir> "
                         ):
                             hook._classify("cd sub && git ls-remote origin")
-                        # A value the module didn't read is `$`, as `_unvouched_directory` says
                         with (
                             operator_rules(allow=["Bash(pushd *)"]),
-                            self.assertRaisesRegex(hook.NoOpinion, r": \$CDPATH/sub\$; "),
+                            self.assertRaises(hook.NoOpinion),
                         ):
                             hook._classify('pushd "sub$x" && git ls-remote origin')
                         run.assert_not_called()  # decided before git runs in `sub`, or anywhere
@@ -1727,10 +1726,11 @@ class ReadsTheRemotesARepositoryConfigures(Verdicts, unittest.TestCase):
                     self.assert_allowed("cd ./sub && git ls-remote origin", "the control")
                     self.assert_no_opinion("git ls-remote origin && cd sub && ls", "after git")
                     self.assert_allowed("git ls-remote origin && cd ./sub && ls", "its control")
-                    self.assert_allowed("cd sub && git log -1", "the gap #118 records")
-                    # Through `-C .` too: its run bases keep the `CDPATH` entry for the remote
-                    # check, and the read scope, as without `-C`, doesn't place it
-                    self.assert_allowed("cd sub && git -C . log -1", "as without -C: #118")
+                    self.assert_no_opinion("cd sub && git log -1", "where git runs, #118")
+                    self.assert_allowed("cd ./sub && git log -1", "its control")
+                    # Through `-C .` too
+                    self.assert_no_opinion("cd sub && git -C . log -1", "as without -C")
+                    self.assert_allowed("cd ./sub && git -C . log -1", "its control")
                     self.assert_no_opinion("cd sub && git -C . ls-remote origin", "as without -C")
 
     def test_a_directory_outside_the_read_roots_is_not_asked(self):
@@ -2669,7 +2669,7 @@ class MatchesTheHostsOwnCaution(Verdicts, unittest.TestCase):
             ("tail [-]f x", "tail -n 5 x"),
             ("date [-]s 2020-01-01", "date +%s"),
             ("jq e* f.json", "jq . f.json"),
-            ("cd d*", "cd docs"),
+            ("cd d*", "cd ./docs"),
             ("gh api [-]XPOST repos/a/b/issues", "gh api repos/a/b/issues"),
         ):
             with self.subTest(command=refused):
@@ -2975,11 +2975,14 @@ class ObservedCommandsStayApproved(Verdicts, unittest.TestCase):
         )
 
     def test_a_relative_cd_then_jq(self):
-        self.assert_allowed(
-            "cd my/dir && "
-            "jq -r '.containerDefinitions[0].environment[] | .name' "
+        """Spelled `cd ./my/dir` since #118: `CDPATH`, which a startup file can set, may take
+        `cd my/dir` anywhere, so the `jq` after it may read anything."""
+        jq = (
+            " && jq -r '.containerDefinitions[0].environment[] | .name' "
             "'12345678:my.house-1:lorem_ipsum:6.x.y.gz' | sort"
         )
+        self.assert_allowed(f"cd ./my/dir{jq}")
+        self.assert_no_opinion(f"cd my/dir{jq}", "CDPATH may redirect it")
 
     def test_an_absolute_cd_to_the_repository_root(self):
         """Never a classifier problem -- the target resolves to the root -- and worth
@@ -5693,7 +5696,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             for command in (
                 "p=.; grep -rl PRIVATE $p",
                 'for p in .; do grep -rl PRIVATE "$p"; done',
-                "p=src; cd $p; grep -rl PRIVATE .",
+                "p=./src; cd $p; grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5702,7 +5705,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 'p=.; if true; then p=~; fi; grep -rl PRIVATE "$p"',
                 '_=.; echo ~; grep -rl PRIVATE "$_"',
                 'p=.; { p=/proc/self; }; cat "$p"/environ',
-                "p=src; { p=../../..; }; cd $p; grep -rl PRIVATE .",
+                "p=./src; { p=../../..; }; cd $p; grep -rl PRIVATE .",
                 'for p in .; do p=~; grep -rl PRIVATE "$p"; done',
                 'for p in .; do p=/proc/self; cat "$p"/environ; done',
                 'for p in .; do true; done; for q p in x ~; do grep -rl PRIVATE "$p"; done',
@@ -5733,7 +5736,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_no_opinion(command)
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
-            self.assert_allowed("pushd src; grep -rl PRIVATE .", "the control")
+            self.assert_allowed("pushd ./src; grep -rl PRIVATE .", "the control")
             self.assert_no_opinion("pushd ~-; grep -rl PRIVATE .")
 
     def test_a_tilde_prefix_the_shell_holds(self):
@@ -5844,8 +5847,8 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             for command in (
                 "cat < README.md",
                 "cat < sub/x.txt",
-                "cd src && wc -l < lib/x.txt",
-                "cd src && x=$(wc -l < lib/x.txt); echo $x",
+                "cd ./src && wc -l < lib/x.txt",
+                "cd ./src && x=$(wc -l < lib/x.txt); echo $x",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5859,7 +5862,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
             with operator_rules(allow=["Bash(pushd *)", "Bash(wc *)"]):
-                self.assert_allowed("pushd sub && wc -l < x.txt", "the control")
+                self.assert_allowed("pushd ./sub && wc -l < x.txt", "the control")
                 self.assert_allowed("pushd ../outside && wc -l hostname", "the rule's to grant")
                 for command in (
                     "pushd ../outside && wc -l < hostname",
@@ -5887,12 +5890,12 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
 
     def test_a_read_from_a_directory_the_shell_supplies(self):
         """After `pushd "$d"` the shell can be anywhere, and so can every program after it,
-        however the words it reads are spelled (#72). One `d=src` is the one value `d` holds."""
+        however the words it reads are spelled (#72). One `d=./src` is the one value `d` holds."""
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
             for command in (
-                "pushd src; grep -rl PRIVATE .",
-                'd=src; pushd "$d"; grep -rl PRIVATE .',
-                "d=src; pushd $d; grep -rl PRIVATE .",
+                "pushd ./src; grep -rl PRIVATE .",
+                'd=./src; pushd "$d"; grep -rl PRIVATE .',
+                "d=./src; pushd $d; grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5917,8 +5920,8 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         `core.fsmonitor`."""
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
             for command in (
-                "pushd src; grep -rl PRIVATE",
-                "pushd src; git status",
+                "pushd ./src; grep -rl PRIVATE",
+                "pushd ./src; git status",
                 "echo pushd -; ls",  # a word `pushd` that is no command moves nothing
             ):
                 with self.subTest(command=command):
@@ -5951,9 +5954,9 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         `pushd "$d"`."""
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
             for command in (
-                "pushd src; grep -rl PRIVATE .",
-                "pushd src >/dev/null 2>&1; grep -rl PRIVATE .",
-                "echo pushd a b; ls",  # a word `pushd` that is no command moves nothing
+                "pushd ./src; grep -rl PRIVATE .",
+                "pushd ./src >/dev/null 2>&1; grep -rl PRIVATE .",
+                "echo pushd ./a b; ls",  # a word `pushd` that is no command moves nothing
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5966,7 +5969,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                     self.assert_no_opinion(command)
             self.assert_refused_outright("pushd a/b/proj .ssh; grep -rl PRIVATE .")
         with a_project_below_home():
-            self.assert_allowed("cd src; grep -rl PRIVATE .", "the control")
+            self.assert_allowed("cd ./src; grep -rl PRIVATE .", "the control")
             self.assert_refused_outright(
                 "cd a/b/proj .ssh; grep -rl PRIVATE .", "`cd` takes one operand here"
             )
@@ -7392,8 +7395,8 @@ class ResolvesThroughALinkTheCommandMakes(Verdicts, unittest.TestCase):
             ):
                 with self.subTest(command=command):
                     self.assert_no_opinion(command, "reads outside the project through j")
-            self.assert_allowed("ln -s src j && cd j && cat lib/x.txt", "the control")
-            self.assert_refused("ln -s ~ j && cd j && cat .bashrc", "a cd out of the project")
+            self.assert_allowed("ln -s src j && cd ./j && cat lib/x.txt", "the control")
+            self.assert_refused("ln -s ~ j && cd ./j && cat .bashrc", "a cd out of the project")
 
     def test_a_link_made_inside_a_substitution(self):
         """The body is read after the words around it, so the command is read again once its
@@ -7849,15 +7852,15 @@ class RefusesACredentialStoreAWildcardOrABaseReaches(Verdicts, unittest.TestCase
             self.assert_allowed("cat lib/x.txt", "the control: in the project from each base")
             self.assert_refused_outright("cat ../../../../.ssh/id_rsa", "~/.ssh, from src")
         with a_project_below_home():
-            self.assert_allowed("cd src && cat lib/x.txt", "the control")
+            self.assert_allowed("cd ./src && cat lib/x.txt", "the control")
             self.assert_refused_outright("cd src && cat ../../../../.ssh/id_rsa")
 
     def test_each_way_to_change_the_working_directory(self):
         """A `cd` with an option, a `cd` after another, a `pushd` and a substitution's body each
         resolve a relative word from where the shell is by then."""
         with a_project_below_home():
-            self.assert_allowed("cd -P src && cat lib/x.txt", "the control")
-            self.assert_allowed("cd src && cd lib && cat x.txt", "the control")
+            self.assert_allowed("cd -P ./src && cat lib/x.txt", "the control")
+            self.assert_allowed("cd ./src && cd ./lib && cat x.txt", "the control")
             for command in (
                 "cd -P src && cat ../../../../.ssh/id_rsa",
                 "cd -L src && cat ../../../../.ssh/id_rsa",
@@ -7875,8 +7878,8 @@ class RefusesACredentialStoreAWildcardOrABaseReaches(Verdicts, unittest.TestCase
         project and approved reading through it, with no rule."""
         with a_project_below_home() as project:
             (project / "src" / "lib2").symlink_to(project.parents[2] / ".ssh")
-            self.assert_allowed("cd -P src && cat lib/x.txt", "the control")
-            self.assert_refused_outright("cd -P src && cat lib2/id_rsa", "src/lib2 is ~/.ssh")
+            self.assert_allowed("cd -P ./src && cat lib/x.txt", "the control")
+            self.assert_refused_outright("cd -P ./src && cat lib2/id_rsa", "src/lib2 is ~/.ssh")
 
     def test_more_working_directories_than_it_reads(self):
         """Each `cd` doubles the directories a relative word may be resolved from, and one that
@@ -7941,25 +7944,27 @@ class RefusesACredentialStoreAWildcardOrABaseReaches(Verdicts, unittest.TestCase
         `k`. `main` refuses `cd k*` since #50, as a glob for a program with a validator, and
         `pushd` has none."""
         with a_project_below_home():
-            self.assert_allowed("cd src && cat lib/x.txt", "the control")
+            self.assert_allowed("cd ./src && cat lib/x.txt", "the control")
             self.assert_refused_outright("cd k* && cat id_rsa", "k* can be k, which is ~/.ssh")
             with operator_rules(allow=["Bash(cat *)", "Bash(pushd *)"]):
                 self.assert_allowed('pushd "$d" && cat README.md', "the control")
                 self.assert_refused_outright('pushd "$d" && cat .ssh/id_rsa', "$d can be ~")
-                self.assert_allowed("pushd src && cat lib/x.txt", "the control")
+                self.assert_allowed("pushd ./src && cat lib/x.txt", "the control")
                 self.assert_refused_outright("pushd k* && cat id_rsa", "k* can be k")
 
     def test_a_directory_a_program_or_cdpath_moves_to(self):
         """`git -C`, `tar -C` and `env --chdir` resolve a relative word from the directory they
         name. Both shells look `cd .ssh` up in `CDPATH` first, which a startup file can set to
         `~`, so `cd .ssh` is refused, and a relative word after `cd .config` is read from
-        `~/.config` too."""
+        `~/.config` too. Not refused outright, `cd .config && ls` is no opinion since #118:
+        `CDPATH` may take it anywhere, where no word is placed."""
         with a_project_below_home():
+            self.assert_no_opinion("cd .config && ls", "CDPATH may redirect it")
             for command in (
                 "git -C src diff --no-index lib/x.txt /dev/null",
                 "grep -C 3 one README.md",
-                "cd src && cat lib/x.txt",
-                "cd .config && ls",
+                "cd ./src && cat lib/x.txt",
+                "cd ./.config && ls",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -8740,24 +8745,24 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
         """A recursive read after it would read the home directory, `~/.ssh` included."""
         with a_project_below_home():
             for command in (
-                "d=src; cd $d && grep -rl PRIVATE .",
-                "d=src && cd $d && grep -rl PRIVATE .",
-                "true; d=src; cd $d && grep -rl PRIVATE .",
-                "true\nd=src; cd $d && grep -rl PRIVATE .",
+                "d=./src; cd $d && grep -rl PRIVATE .",
+                "d=./src && cd $d && grep -rl PRIVATE .",
+                "true; d=./src; cd $d && grep -rl PRIVATE .",
+                "true\nd=./src; cd $d && grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control: the assignment runs first")
             for command in (
-                "cd $d && grep -rl PRIVATE .; d=src",
-                "cd $d; grep -rl PRIVATE .; d=src",
+                "cd $d && grep -rl PRIVATE .; d=./src",
+                "cd $d; grep -rl PRIVATE .; d=./src",
                 # Skipped, or run in a subshell: bash runs each command of a pipeline in one, and
                 # a command behind `&` in one in the background
-                "false && d=src; cd $d && grep -rl PRIVATE .",
-                "true || d=src; cd $d && grep -rl PRIVATE .",
-                "false &&\nd=src; cd $d && grep -rl PRIVATE .",
-                "d=src | cat; cd $d && grep -rl PRIVATE .",
-                "cat /dev/null | d=src; cd $d && grep -rl PRIVATE .",
-                "d=src & cd $d && grep -rl PRIVATE .",
+                "false && d=./src; cd $d && grep -rl PRIVATE .",
+                "true || d=./src; cd $d && grep -rl PRIVATE .",
+                "false &&\nd=./src; cd $d && grep -rl PRIVATE .",
+                "d=./src | cat; cd $d && grep -rl PRIVATE .",
+                "cat /dev/null | d=./src; cd $d && grep -rl PRIVATE .",
+                "d=./src & cd $d && grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_refused(command, "cd went to the home directory")
@@ -8791,8 +8796,8 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
         group that ends a pipeline, which zsh runs in the shell itself."""
         with a_project_below_home():
             for command in (
-                "{ true; }; d=src; cd $d && grep -rl PRIVATE .",
-                "if true; then true; fi\nd=src; cd $d && grep -rl PRIVATE .",
+                "{ true; }; d=./src; cd $d && grep -rl PRIVATE .",
+                "if true; then true; fi\nd=./src; cd $d && grep -rl PRIVATE .",
                 "for f in src; do\ncat $f/lib/x.txt\ndone",
                 "for x in a; do\nfor f in src; do cat $f/lib/x.txt; done\ndone",
                 "false && for d in src; do cat $d/lib/x.txt; done",
@@ -8801,15 +8806,15 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control: the binding runs first")
             for command in (
-                "false && { true; d=src; }; cd $d && grep -rl PRIVATE .",
-                "if false; then true; d=src; fi; cd $d && grep -rl PRIVATE .",
-                "if false; then\nd=src\nfi; cd $d && grep -rl PRIVATE .",
-                "if true; then true; else true; d=src; fi; cd $d && grep -rl PRIVATE .",
-                "false && {\nd=src\n}; cd $d && grep -rl PRIVATE .",
-                "while false; do\nd=src\ndone; cd $d && grep -rl PRIVATE .",
-                "{\nd=src\n} | cat; cd $d && grep -rl PRIVATE .",
-                "{ true; d=src; } & cd $d && grep -rl PRIVATE .",
-                "cat /dev/null | { true; d=src; }; cd $d && grep -rl PRIVATE .",
+                "false && { true; d=./src; }; cd $d && grep -rl PRIVATE .",
+                "if false; then true; d=./src; fi; cd $d && grep -rl PRIVATE .",
+                "if false; then\nd=./src\nfi; cd $d && grep -rl PRIVATE .",
+                "if true; then true; else true; d=./src; fi; cd $d && grep -rl PRIVATE .",
+                "false && {\nd=./src\n}; cd $d && grep -rl PRIVATE .",
+                "while false; do\nd=./src\ndone; cd $d && grep -rl PRIVATE .",
+                "{\nd=./src\n} | cat; cd $d && grep -rl PRIVATE .",
+                "{ true; d=./src; } & cd $d && grep -rl PRIVATE .",
+                "cat /dev/null | { true; d=./src; }; cd $d && grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_refused(command, "cd went to the home directory")
@@ -9578,7 +9583,8 @@ class ApprovesCdInsideTheRepository(Verdicts, unittest.TestCase):
 
     def test_a_target_inside_the_repository(self):
         self.assert_allowed(f"cd '{hook.REPO_ROOT}' && wc -l AGENTS.md", "the root")
-        self.assert_allowed("cd docs && ls", "a directory inside it")
+        self.assert_allowed("cd ./docs && ls", "a directory inside it")
+        self.assert_no_opinion("cd docs && ls", "CDPATH may redirect it, #118")
         self.assert_allowed("cd . && ls", "a no-op")
         self.assert_allowed(f"cd -P '{hook.REPO_ROOT}/docs' && ls", "a flag it may carry")
 
@@ -9598,8 +9604,47 @@ class ApprovesCdInsideTheRepository(Verdicts, unittest.TestCase):
                 self.assert_refused(command)
 
     def test_the_rest_of_the_command_is_still_checked(self):
-        self.assert_refused("cd docs && touch PWNED", "runs touch")
+        self.assert_refused("cd ./docs && touch PWNED", "runs touch")
         self.assert_refused(f"cd '{hook.REPO_ROOT}' && rm -rf build/", "runs rm")
+
+    def test_a_target_cdpath_may_redirect(self):
+        """#118: both shells look a target up in `CDPATH` first, unless it starts with `/`, `./`
+        or `../`, and a startup file this module can't read may set it: with a `sub` in both,
+        bash 5.2.37 took `CDPATH`'s. A program after `cd sub` may then run anywhere, and read
+        there what its words name, or the whole directory, as `grep -r` with no file does, or
+        run the `core.fsmonitor` of the repository there, as `git status` does. Such a target
+        is placed below `UNREAD_VALUE`, which leaves every program in the command to the rules,
+        wherever the `cd` stands. `./sub` is never looked up, and is each control.
+
+        A word `cd` that is no command adds its target too, as `_directory_targets` reads every
+        one as a move: the cost of `echo cd sub; ls` and `grep -w cd README.md`."""
+        with a_project_below_home() as project:
+            (project / "sub").mkdir()
+            (project / "sub" / "data").write_text("one\n")
+            for no_opinion, control in (
+                ("cd sub && cat data", "cd ./sub && cat data"),
+                ("cd other && cat data", "cd ./other && cat data"),
+                ("cd sub && grep -r SECRET", "cd ./sub && grep -r SECRET"),
+                ("cd sub && git status", "cd ./sub && git status"),
+                ("cd -P sub && ls", "cd -P ./sub && ls"),
+                ("cd -- sub && ls", "cd -- ./sub && ls"),
+                ("cd sub", "cd ./sub"),
+                ("git status; cd sub", "git status; cd ./sub"),
+                ("echo cd sub; ls", "echo cd ./sub; ls"),
+                ("grep -w cd README.md", "grep -w cd ./README.md"),
+            ):
+                with self.subTest(no_opinion=no_opinion):
+                    self.assert_no_opinion(no_opinion, "CDPATH may take the cd anywhere")
+                    self.assert_allowed(control, "./ is never looked up in CDPATH")
+            with operator_rules(allow=["Bash(pushd *)"]):
+                self.assert_no_opinion("pushd sub; grep -rl SECRET", "as for cd")
+                self.assert_allowed("pushd ./sub; grep -rl SECRET", "its control")
+            with operator_rules(allow=["Bash(cd *)", "Bash(cat *)", "Bash(wc *)"]):
+                self.assert_allowed("cd sub && cat data", "a rule for each program decides")
+                # Not an input redirection after it, refused outright as after `pushd "$d"`:
+                # a rule matches the command with the redirection stripped
+                self.assert_refused_outright("cd sub && wc -l < data", "read from $CDPATH/sub")
+                self.assert_allowed("cd ./sub && wc -l < data", "its control")
 
 
 class ApprovesCdIntoTheScratchpad(Verdicts, unittest.TestCase):
@@ -9691,7 +9736,7 @@ class RefusesCdTargetsThatOnlyLookInside(Verdicts, unittest.TestCase):
         """One shared case, so a rewrite of the `cd` check that breaks the old contract
         fails here too rather than only in `ApprovesCdInsideTheRepository`."""
         self.assert_refused("cd /tmp && ls")
-        self.assert_allowed("cd docs && ls", "`ApprovesCdInsideTheRepository` asserts this")
+        self.assert_allowed("cd ./docs && ls", "`ApprovesCdInsideTheRepository` asserts this")
 
     @open_finding(
         "E-05",
@@ -9780,8 +9825,8 @@ class RefusesADotDotAfterALinkOut(Verdicts, unittest.TestCase):
     def test_a_cd(self):
         with self._project():
             for refused, control in (
-                ("cd sub/l/.. && ls", "cd sub/m/.. && ls"),
-                ("cd -P sub/l/.. && ls", "cd -P sub/m/.. && ls"),
+                ("cd ./sub/l/.. && ls", "cd ./sub/m/.. && ls"),
+                ("cd -P ./sub/l/.. && ls", "cd -P ./sub/m/.. && ls"),
             ):
                 with self.subTest(refused=refused):
                     self.assert_refused_outright(refused, "lands outside the project")

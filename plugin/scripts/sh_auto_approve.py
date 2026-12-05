@@ -3472,8 +3472,8 @@ def _check_git_remote_reach(args: list[str], scope: _ReadScope | None) -> None:
     and contacts nothing. Not from the project as well, where the session's working directory
     is another: in a directory that holds the repository, git there takes the name for a path.
     Before git runs anywhere, a directory `_unvouched_directory` finds is no opinion: one below
-    `UNREAD_VALUE`, where git may run though no base says, as after a `cd` that `CDPATH` may
-    redirect, whose reason names the ``./`` spelling `CDPATH` never redirects, and one the read
+    `UNREAD_VALUE`, which this module didn't read, as after `pushd "$d"` or a `cd` that `CDPATH`
+    may redirect, whose reason names the ``./`` spelling `CDPATH` never redirects, and one the read
     scope doesn't hold, whose config may name a program git runs, as for ``-C``. A `cd` counts
     wherever it stands, as for the read scope: one after git too, since a loop can run git again
     after it. A remote with ``remote.<name>.vcs`` is fetched by a ``git-remote-<vcs>`` program,
@@ -3487,14 +3487,6 @@ def _check_git_remote_reach(args: list[str], scope: _ReadScope | None) -> None:
         return
     if scope is None:
         raise NoOpinion("git given a remote, and no directory to resolve it from")
-    # `_working_directories` puts each target `CDPATH` may redirect below `UNREAD_VALUE` itself
-    redirected = next((cwd for cwd in scope.run_bases if cwd.startswith(UNREAD_VALUE)), None)
-    if redirected is not None:
-        place = _shown(redirected, first="$CDPATH")
-        raise NoOpinion(
-            f"git may run where CDPATH takes a cd, which this module can't read: {place}; "
-            "a cd target spelled ./<dir> is never looked up in CDPATH"
-        )
     _check_where_it_runs(_unvouched_directory(scope.run_bases, _for_git(scope)))
     for cwd in scope.run_bases:
         for name in names or [None]:
@@ -3545,8 +3537,8 @@ def _check_git_repository(args: list[str], scope: _ReadScope | None) -> None:
     Neither starts a program the config names: with `core.fsmonitor` set, git 2.48.1 ran it for
     ``git status`` and for neither of these. Before git runs anywhere, a directory
     `_unvouched_directory` finds is no opinion, as in `_check_git_remote_reach`. A directory
-    below `UNREAD_VALUE`, where `CDPATH` may take a `cd`, is not asked from, and stays the gap
-    #118 records.
+    below `UNREAD_VALUE`, where `CDPATH` may take a `cd`, is not asked from: it is in the bases
+    as well, so `_check_where_git_runs` leaves git to the rules after this check (#118).
 
     Not read: a nested repository the index holds as a gitlink, whose config ``git status`` and
     ``git diff`` run git under (#179), and what changes between this check and the command,
@@ -6100,10 +6092,8 @@ def _directory_scope(
 
     Raises ``NoOpinion`` for a directory below `UNREAD_VALUE` among the bases, where no path can
     be placed: a glob or a substitution, which ``_check_command`` has already refused in its
-    place, and a variable, which may still hold the value the shell had before. The run bases
-    may keep one, from a `cd` that `CDPATH` may redirect, for `_check_git_remote_reach` to judge:
-    refused here, ``cd sub && git -C . log -1`` would be no opinion where ``cd sub && git log
-    -1`` is approved, #118's gap closed for one spelling only.
+    place, a variable, which may still hold the value the shell had before, and a `cd` target
+    `CDPATH` may redirect, `_cdpath_redirects`.
     """
     directory = _directory_word(token, parts)
     bases = _changed_directories(directory, values, scope.bases)
@@ -7701,8 +7691,8 @@ def _working_directories(
     The second list adds the directories `CDPATH` may take the shell to, which only the
     credential check reads. The third starts from `_run_bases` instead, the directory the shell
     is in, and takes each target as the first does, with `$PWD` each of its own: where a program
-    may run. A target `CDPATH` may redirect adds a directory below `UNREAD_VALUE` to it, since
-    `CDPATH` can lead anywhere.
+    may run. A target `CDPATH` may redirect adds a directory below `UNREAD_VALUE` to the first
+    and the third, `_cdpath_redirects`, since `CDPATH` can lead anywhere.
 
     A target is read as each of its `_spellings`, so one the shell supplies, such as `"$d"`,
     gives a directory below `UNREAD_VALUE`, and so does a target the shell picks, as `pushd -`
@@ -7720,6 +7710,9 @@ def _working_directories(
     are in the home directory, so for the credential check each such target is read from there
     too.
     A directory that is in a store, as `cd .ssh` can be, refuses the command outright.
+    For the read scope and where programs run, each such target leads below `UNREAD_VALUE`, where
+    no path is placed: `_unvouched_directory` leaves every program in the command to the rules,
+    as after `cd "$d"` (#118). `cd ./sub` is the spelling `CDPATH` never redirects.
     """
     if inherited is not None:
         bases, shell_bases = list(inherited.bases), list(inherited.shell_bases)
@@ -7732,13 +7725,12 @@ def _working_directories(
         for target in _directory_targets(segment, parts):
             spellings = _spellings(target, values, shell_bases)
             placed = _spellings(target, values, shell_bases, before=False)
-            bases = _and_moved(bases, placed)
+            bases = list(dict.fromkeys(_and_moved(bases, placed) + _cdpath_redirects(placed)))
             # `$PWD` is where the shell is, one of the run bases, and not the project as well
             run_placed = _spellings(target, values, run_bases, before=False)
-            redirected = [
-                _joined(UNREAD_VALUE, path) for path in run_placed if _searches_cdpath(path)
-            ]
-            run_bases = list(dict.fromkeys(_and_moved(run_bases, run_placed) + redirected))
+            run_bases = list(
+                dict.fromkeys(_and_moved(run_bases, run_placed) + _cdpath_redirects(run_placed))
+            )
             moved = [
                 placement
                 for path in spellings
@@ -7755,6 +7747,15 @@ def _working_directories(
                     raise NotReadOnly(f"cd into a credential store, through CDPATH: {target}")
             shell_bases += added
     return bases, shell_bases, run_bases
+
+
+def _cdpath_redirects(placed: list[str]) -> list[str]:
+    """Where `CDPATH` may take a `cd` to each of ``placed``: below `UNREAD_VALUE`, as anywhere.
+
+    Each starts with `UNREAD_VALUE`, where every other base is absolute, which is how
+    `_unvouched_directory` tells it.
+    """
+    return [_joined(UNREAD_VALUE, path) for path in placed if _searches_cdpath(path)]
 
 
 def _and_moved(bases: list[str], placed: list[str]) -> list[str]:
@@ -7803,10 +7804,18 @@ def _unvouched_directory(bases: list[str], scope: _ReadScope) -> str | None:
     `pushd ~`, `pushd ..`, `pushd "$d"` and `pushd -`. The directories a command starts in are
     the session's, which it doesn't judge: what the repository there has git run is
     `_check_git_repository`'s to read.
+
+    A directory `CDPATH` may take a `cd` to, `_cdpath_redirects`, is shown below `$CDPATH`, with
+    the spelling `CDPATH` never redirects.
     """
     session = _session_bases()
     for base in bases:
         if base not in session and (UNREAD_VALUE in base or not _in_scope(base, scope)):
+            if base.startswith(UNREAD_VALUE):
+                return (
+                    f"{_shown(base, first='$CDPATH')}, where CDPATH may take a cd; "
+                    "a cd target spelled ./<dir> is never looked up in CDPATH"
+                )
             return _shown(base)
     return None
 
