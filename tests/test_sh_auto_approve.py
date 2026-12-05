@@ -50,7 +50,8 @@ from a command that prompted in a real session.
           ObservedCommandsStayApproved, AllowsALoopVariableBoundToLiterals,
           ReadsGhOnEachTurnOfALoop, SplicesFlagsFromALiteralAssignment,
           AllowsACopyIntoTheScratchDirectory, AllowsAQuotedDateWhoseOutputIsUnsigned,
-          TheWideningsHaveAnEdge, ApprovesCurlOnAListedSite, CurlStopsAtTheListedSites
+          TheWideningsHaveAnEdge, SplicesAVariableIntoARedirection, ApprovesCurlOnAListedSite,
+          CurlStopsAtTheListedSites
      6  Lexing, quoting, and where a command ends
           RefusesShellSyntaxTheLexerMisreads, RefusesPunctuationThatBashWouldReject,
           ResolvesQuotingBeforeLexing, RefusesQuotingBashReadsDifferently,
@@ -3895,9 +3896,12 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
                     self.assert_refused(command, "the shell reads another path")
 
     def test_a_scratch_path_the_module_cannot_resolve(self):
-        """The observed session builds the path into a variable and writes through it.
-        `$S` is a word this module never read, so `> "$S/out"` is a write to an unknown
-        path and stays refused -- the literal spelling is the one that passes."""
+        """The observed session builds the path into a variable and writes through it. A name
+        with a capital letter is one the hook refuses to bind, a name the command doesn't bind
+        is a word this module never read, and so is a path a command prints: each is a write to
+        an unknown path, and stays refused. A lowercase name the command binds is read as
+        `SplicesAVariableIntoARedirection` says (#128)."""
+        self.assert_allowed(f's={SCRATCH} && wc -l AGENTS.md > "$s/out.txt"', "the control")
         self.assert_refused(f'S={SCRATCH} && wc -l AGENTS.md > "$S/out.txt"')
         self.assert_refused('wc -l AGENTS.md > "${SCRATCH}/out.txt"')
         self.assert_refused(f"wc -l AGENTS.md > $(echo {SCRATCH})/out.txt")
@@ -3934,7 +3938,8 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
 
     def test_an_input_redirect_target_the_shell_computes(self):
         """The pseudo-device check reads literal text, so a target assembled at runtime is
-        exactly what it cannot see."""
+        exactly what it cannot see. One assembled from the names the command binds is read as
+        the path it spells, which is held to the same check (#128)."""
         self.assert_refused('x=/dev/t; y=cp/example.com/80; cat < "$x$y"')
         self.assert_refused("cat < \"/dev/\"'tcp/example.com/80'")
         self.assert_refused("cat < $f")
@@ -3965,6 +3970,179 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assert_refused(command)
+
+
+class SplicesAVariableIntoARedirection(Verdicts, unittest.TestCase):
+    """#128: a `>` or `<` whose target used a variable was refused wherever the variable led, as
+    a redirection the hook couldn't place: `s=<scratchpad>; jq -r .title "$s/a.json" > $s/a.md`
+    and `f=README.md; wc -l < $f` prompted, where the same paths written out were approved.
+
+    A name the command binds is read in the target as in a file operand: each value an
+    assignment of literal text or a `for` list of literal words gives it, where the shell holds
+    that value (`_unsettled_names`). The target then gets the verdict of each path it spells,
+    and is refused outright where it isn't one the command could spell out, as a redirection the
+    hook can't place was: an allow rule matches the command with the redirection stripped.
+
+    Each approval sits beside its paths written out, and each refusal beside a control approved
+    under the same setup.
+    """
+
+    def test_the_commands_that_prompted(self):
+        """One of each session the issue counts, and the loop its first comment adds."""
+        for spliced, written in (
+            (
+                f's={SCRATCH}; jq -r .title "$s/a.json" > $s/a.md',
+                f"jq -r .title {SCRATCH}/a.json > {SCRATCH}/a.md",
+            ),
+            ("f=AGENTS.md; wc -l < $f", "wc -l < AGENTS.md"),
+            (
+                (
+                    "for v in 2.48.2 2.49.0; do gh api "
+                    '"repos/git/git/contents/Documentation/RelNotes/$v.adoc?ref=master" '
+                    f"-H 'Accept: application/vnd.github.raw' > {SCRATCH}/rel-$v.adoc; done"
+                ),
+                (
+                    'gh api "repos/git/git/contents/Documentation/RelNotes/2.49.0.adoc?ref=master" '
+                    f"-H 'Accept: application/vnd.github.raw' > {SCRATCH}/rel-2.49.0.adoc"
+                ),
+            ),
+        ):
+            with self.subTest(spliced=spliced):
+                self.assert_allowed(written, "the control: the paths written out")
+                self.assert_allowed(spliced, "the same paths")
+
+    def test_each_spelling_of_the_use_and_the_operator(self):
+        """Quoted or not, braced or not, and each operator a path written out may use."""
+        uses = ('"$s/out.txt"', "$s/out.txt", "${s}/out.txt", '"${s}"/out.txt', '$s"/out.txt"')
+        for operator in (">", ">>", "&>", "&>>"):
+            self.assert_allowed(f"wc -l AGENTS.md {operator} {SCRATCH}/out.txt", "the control")
+            for use in uses:
+                command = f"s={SCRATCH}; wc -l AGENTS.md {operator} {use}"
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "a file in the scratchpad")
+        for command in (
+            'f=AGENTS.md; wc -l < "$f"',
+            "f=AGENTS.md; wc -l <${f}",
+            "d=plugin/hooks; wc -l < $d/hooks.json",
+            'd=plugin; f=hooks.json; wc -l < "$d/hooks/$f"',
+            "d=plugin && cat < $d/hooks/hooks.json | jq .",
+            "for f in AGENTS.md CLAUDE.md; do wc -l < $f; done",
+            f"s={SCRATCH}; x=$(wc -l < $s/out.txt); echo $x",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "a file in the read roots")
+
+    def test_where_each_value_leads(self):
+        """The verdict of the path the target spells: a write outside the scratchpad, out of it
+        by `..`, into another session's, a read outside the read roots, of a socket, and of a
+        relative path with a `..`, which `wc -l < plugin/../AGENTS.md` is refused for too."""
+        for approved, refused in (
+            (f"s={SCRATCH}; wc -l AGENTS.md > $s/x", "s=/etc; wc -l AGENTS.md > $s/x"),
+            (f"s={SCRATCH}; wc -l AGENTS.md > $s/x", f"s={SCRATCH}/../..; wc -l AGENTS.md > $s/x"),
+            (f"s={SCRATCH}; wc -l AGENTS.md > $s/x", f"s={OTHER_SCRATCH}; wc -l AGENTS.md > $s/x"),
+            (f"s={SCRATCH}; wc -l AGENTS.md > $s/x", "s=AGENTS.md; wc -l AGENTS.md > $s"),
+            (
+                f"for v in a b; do wc -l AGENTS.md > {SCRATCH}/$v; done",
+                f"for v in a ..; do wc -l AGENTS.md > {SCRATCH}/$v; done",
+            ),
+            ("d=plugin; wc -l < $d/hooks/hooks.json", "d=/etc; wc -l < $d/hostname"),
+            ("d=plugin; wc -l < $d/hooks/hooks.json", "d=..; wc -l < $d/AGENTS.md"),
+            ("d=plugin; wc -l < $d/hooks/hooks.json", "d=plugin/..; wc -l < $d/AGENTS.md"),
+            ('x=plugin/hooks; y=/hooks.json; cat < "$x$y"', 'x=/dev/t; y=cp/x/80; cat < "$x$y"'),
+        ):
+            with self.subTest(refused=refused):
+                self.assert_allowed(approved, "the control")
+                self.assert_refused_outright(refused)
+
+    def test_a_credential_store_or_a_link_out(self):
+        """In a scratch home, with the link `k` to its `.ssh` in the project: through the link,
+        in the store, and in the directory that holds it, each refused outright."""
+        with a_project_below_home() as project:
+            home = project.parent.parent.parent
+            for approved, refused in (
+                ("s=src; wc -l < $s/lib/x.txt", "s=k; wc -l < $s/id_rsa"),
+                (f"s={project}; wc -l < $s/README.md", f"s={home}/.ssh; wc -l < $s/id_rsa"),
+                (f"s={project}; wc -l < $s/README.md", f"s={home}; wc -l < $s/.ssh/id_rsa"),
+                (f"s={SCRATCH}; echo x > $s/k", f"s={home}/.ssh; echo x > $s/authorized_keys"),
+            ):
+                with self.subTest(refused=refused):
+                    self.assert_allowed(approved, "the control")
+                    self.assert_refused_outright(refused)
+
+    def test_a_value_the_shell_may_not_hold_there(self):
+        """The value the name had before, as the read scope reads it for a file operand: before
+        the binding, in its own command, in a branch the shell may skip, in a subshell, and
+        where another binding shadows it, as one after `do` does (#49)."""
+        approved = f"s={SCRATCH}; wc -l AGENTS.md > $s/x"
+        self.assert_allowed(approved, "the control")
+        self.assert_allowed(
+            f"for s in {SCRATCH}; do true; done; wc -l AGENTS.md > $s/x", "the control: a loop"
+        )
+        for refused in (
+            f"wc -l AGENTS.md > $s/x; s={SCRATCH}",
+            f"s={SCRATCH} > $s/x",
+            f"false && s={SCRATCH}; wc -l AGENTS.md > $s/x",
+            f"s={SCRATCH} | cat; wc -l AGENTS.md > $s/x",
+            f"s={SCRATCH}; s=/etc; wc -l AGENTS.md > $s/x",
+            f"s={SCRATCH}; for x in a; do s=/etc; done; wc -l AGENTS.md > $s/x",
+            f"s={SCRATCH}; read s; wc -l AGENTS.md > $s/x",
+            f"s={SCRATCH}; s+=/../..; wc -l AGENTS.md > $s/x",
+            "wc -l AGENTS.md > $HOME/x",
+            f"s={SCRATCH}; wc -l AGENTS.md > $_/x",
+        ):
+            with self.subTest(refused=refused):
+                self.assert_refused_outright(refused)
+
+    def test_a_target_the_shell_splits_matches_or_rewrites(self):
+        """bash splits the value of an unquoted `$s` and matches it against the directory where
+        it asks for that. zsh with `GLOB_SUBST`, which a startup file can set, matches it too, an
+        operator of `EXTENDED_GLOB` included, and expands its `~` and a leading `=`, the path of
+        a command. zsh reads `$s:h` as the directory holding `$s`. And an empty value, which an
+        unquoted `$s` makes no word of, an operation on the value, a glob in the text around it,
+        and text this module doesn't read as a path: a single-quoted part, an escaped `$` and a
+        command's output. Each refused outright, at a cost: a value with a space, quoted, is the
+        one path it spells to both shells, and so is `$f'.md'`."""
+        self.assert_allowed(f"s={SCRATCH}/d; wc -l AGENTS.md > $s/x", "the control")
+        self.assert_allowed("f=AGENTS.md; wc -l < $f", "the control")
+        for refused in (
+            f"s='{SCRATCH}/a b'; wc -l AGENTS.md > $s",
+            f"s='{SCRATCH}/a b'; wc -l AGENTS.md > \"$s\"",
+            "f='*.md'; wc -l < $f",
+            "f='~/x'; wc -l < $f",
+            "f='AGENTS.md /etc/hostname'; wc -l < $f",
+            "f='^x/AGENTS.md'; wc -l < $f",
+            "f='=ls'; wc -l < $f",
+            "f=; wc -l < $f",
+            "for f in *.md; do wc -l < $f; done",
+            f"s={SCRATCH}/d; wc -l AGENTS.md > $s:h:h/x",
+            "d=src/lib; wc -l < $d:h/x",
+            f"s={SCRATCH}/d/; wc -l AGENTS.md > ${{s%/}}/x",
+            f"s={SCRATCH}; wc -l AGENTS.md > $s/*.txt",
+            "f=AGENTS; wc -l < $f'.md'",
+            'f=AGENTS; wc -l < "\\$f.md"',
+            "f=AGENTS; wc -l < $f$(echo .md)",
+        ):
+            with self.subTest(refused=refused):
+                self.assert_refused_outright(refused)
+
+    def test_past_the_combinations_this_module_reads(self):
+        """A target is read as each combination of its names' values, up to `MAX_WORD_SHAPES`."""
+        words = [f"a{index}" for index in range(hook.MAX_WORD_SHAPES + 1)]
+        loop = "for v in {}; do wc -l AGENTS.md > " + SCRATCH + "/$v; done"
+        self.assert_allowed(loop.format(" ".join(words[:-1])), "the control: as many as it reads")
+        self.assert_refused_outright(loop.format(" ".join(words)))
+
+    @needs_zsh
+    def test_zsh_reads_a_modifier_after_a_name(self):
+        """Where the `:` refusal above comes from: zsh reads `$d:h` as the directory that holds
+        `$d`, `src`, where bash reads `src/lib:h`, which isn't there."""
+        command = "d=src/lib; cat < $d:h/x"
+        with scratch_tree() as root:
+            (Path(root) / "src" / "lib").mkdir(parents=True)
+            (Path(root) / "src" / "x").write_text("read through the modifier\n")
+            self.assertEqual("read through the modifier\n", run_in_zsh(command, root).stdout)
+            self.assertNotEqual(0, run_in_bash(command, root).returncode, "bash read a file")
+        self.assert_refused_outright(command)
 
 
 # The page every case below fetches, beside a flag or a URL that changes it
@@ -5633,8 +5811,10 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
             self.assert_no_opinion("cat sub/out/hostname", "the control: read as an operand")
+            self.assert_allowed("s=sub; cat < $s/x.txt", "the control: a target spliced (#128)")
             for command in (
                 "cat < sub/out/hostname",
+                "s=sub/out; cat < $s/hostname",
                 "cd sub && wc -l < out/hostname",
                 "cd sub && x=$(wc -l < out/hostname); echo $x",
                 "cat < src/../README.md",  # a `..` is refused as it was, wherever it leads
@@ -8754,6 +8934,9 @@ class RefusesAScratchPathThroughALinkOut(Verdicts, unittest.TestCase):
         "wc -l < {}/f",
         "wc -l AGENTS.md > {}/f",
         "wc -l AGENTS.md >> {}/f",
+        # A target spliced from a variable the command binds (#128)
+        "s={}; wc -l < $s/f",
+        "s={}; wc -l AGENTS.md > $s/f",
     )
 
     @contextlib.contextmanager
