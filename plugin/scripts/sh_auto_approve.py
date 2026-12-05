@@ -6405,6 +6405,18 @@ class _ReadGrants:
         directory is listed again only where it is reached with other states, and not at all
         where no pattern can match below it. Raises `OSError` past `MAX_WALKED_ENTRIES` entries,
         which `_in_scope` reads as out of scope.
+
+        Below a link only where it leads into a granted directory (`_leads_into_a_grant`), #136:
+
+        - A reader that doesn't follow links below its operands, as `ls`, `grep -r` and `git -C`
+          don't, reads nothing through one
+        - A reader that does, one of `LINK_FOLLOWERS`, has each link it follows placed on its own
+          (`_followed_links`): one that leads out of the grants is in scope only where it and
+          where it leads are in one root, whose reads no rule withholds
+        - Below a link into a grant, this walk reads each spelling such a reader does:
+          `_walk_for_links` lists a directory once, by the first path it reaches it by, so under
+          a rule for `<dir>/a*/c/secret`, with `<dir>/a` a link to `<dir>/b` and `<dir>/b/c` one
+          to `<dir>/d`, it may place `c` as `<dir>/b/c`, which the rule doesn't match
         """
         key = (absolute, _planned_links_key())
         if key not in self.walks:
@@ -6449,11 +6461,27 @@ class _ReadGrants:
                 )
                 if matched or real_matched:
                     return True
-                if (is_link or is_directory) and (alive or real_alive):
+                if (alive or real_alive) and (
+                    is_directory or (is_link and self._leads_into_a_grant(os.path.join(real, name)))
+                ):
                     spelled[os.path.join(directory, name)] = below
                     if not is_link:
                         real_states[os.path.join(real, name)] = real_below
         return False
+
+    def _leads_into_a_grant(self, link: str) -> bool:
+        """Whether ``link``, by its real directory, leads to a directory in a granted one.
+
+        Any of its `_resolutions` that is a directory, which the walk alone lists, below the real
+        path of any of ``directories``: not the path of a link an `ln` in the command makes, which
+        `_resolutions` gives where the `ln` fails. Raises `OSError` for one it can't resolve, which
+        `_in_scope` reads as out of scope, as the walk would.
+        """
+        return any(
+            os.path.isdir(target)
+            for target in _resolutions(link)
+            if any(_is_under(target, real) for _, real in self.directories)
+        )
 
 
 NO_READ_GRANTS = _ReadGrants([], [], [])
@@ -8378,14 +8406,15 @@ def _short_flag(arg: str, takes_value: set[str], *, bundles: bool) -> tuple[str,
 
 
 def _file_operands(
-    program: str, args: list[str], spec: dict | None = None
+    program: str, args: list[str], spec: dict | None = None, *, unlisted: bool = True
 ) -> list[tuple[int, int]]:
     """Where in `args` the words this reader will open as files are.
 
     Each entry is an index into `args`, and where the path starts in that word: past
     `--from-file=` or `-rf` when it is attached to its flag, 0 when the word is all path.
     Raises `NoOpinion` for a flag in `file_lists`, whose files no word names. `spec` is the
-    reader's `READER_SPECS` entry, unless given.
+    reader's `READER_SPECS` entry, unless given. With `unlisted`, a value attached to a long flag
+    the table lacks counts as a file too, as `--color=always`, so that the read scope checks it.
     """
     spec = READER_SPECS[program] if spec is None else spec
     values = spec.get("values", set())
@@ -8417,7 +8446,8 @@ def _file_operands(
                 flag = _long_flag(name, listed, files)
                 start = len(name) + 1 if equals else 0
                 if start and flag not in listed:
-                    found.append((index, start))  # a value attached to a flag the table lacks
+                    if unlisted:
+                        found.append((index, start))  # a value attached to a flag the table lacks
                     index += 1
                     continue
             else:
@@ -8629,8 +8659,14 @@ def _follow_depth(program: str, args: list[str]) -> int | None:
     return 0
 
 
-def _follower_operands(program: str, args: list[str]) -> list[int]:
-    """The indexes in `args` of the directories a `LINK_FOLLOWERS` reader reads."""
+def _follower_operands(program: str, args: list[str]) -> list[tuple[int, int]]:
+    """Where in `args` the directories a `LINK_FOLLOWERS` reader reads are.
+
+    As `_file_operands` gives them: an index, and where the path starts in that word, past
+    `--from-file=` where it is attached to its flag, as diff's `--from-file=<dir>` is. Only for a
+    flag its table lists as taking a file: a value attached to one it lacks, as diff's
+    `--color=always`, names nothing the reader reads.
+    """
     if program == "find":
         operands = []
         for index, arg in enumerate(args):
@@ -8638,10 +8674,10 @@ def _follower_operands(program: str, args: list[str]) -> list[int]:
                 continue
             if arg.startswith(("-", "(", "!")):
                 break
-            operands.append(index)
+            operands.append((index, 0))
         return operands
     spec = LINK_FOLLOWERS[program].get("spec", {})
-    return [index for index, start in _file_operands(program, args, spec) if not start]
+    return _file_operands(program, args, spec, unlisted=False)
 
 
 def _followed_links(
@@ -8661,8 +8697,10 @@ def _followed_links(
     reads them and the `PICKED` ones a glob or `$(ls)` list gives, and a wildcard the shell
     expands is each name it matches. An operand, or a working directory, below a value this
     module didn't read is the residual a recursive read of it is, as `grep -r x "$d"`: not
-    walked. Raises `NotReadOnly` for operands that come from elsewhere, as `xargs grep -R x`
-    takes them, and for a walk past `MAX_WALKED_ENTRIES`.
+    walked. An operand attached to its flag, as `--from-file=<dir>`, is cut where
+    `_check_read_scope` cuts it. Raises `NotReadOnly` for operands that come from elsewhere, as
+    `xargs grep -R x` takes them, for one attached to a flag it can't cut there, and for a walk
+    past `MAX_WALKED_ENTRIES`.
 
     The walk reads every entry, ignore files or not, and follows each link into where it leads
     as the reader does, so a link in a directory outside the project is found too.
@@ -8672,11 +8710,16 @@ def _followed_links(
         return []
     if operands_elsewhere:
         raise NotReadOnly(f"{program} follows links below directories no word of the command names")
-    indexes = _follower_operands(program, args)
+    operands = _follower_operands(program, args)
     directories: list[str] = []
-    for index in indexes:
-        token = tokens[index]
-        whole = PLACEHOLDER.fullmatch(token)
+    for index, start in operands:
+        token, text = tokens[index], args[index]
+        # A directory attached to its flag: the flag must be written out, so that the token can
+        # be cut where the text is, as `_check_read_scope` cuts it
+        if start and token[:start] != text[:start]:
+            raise NotReadOnly(f"{program} follows links below a flag's value it can't cut: {text}")
+        cut = token[start:]
+        whole = PLACEHOLDER.fullmatch(cut)
         if whole is not None and parts[int(whole.group(1))][0] == PROCESS_SUBSTITUTION:
             continue  # `<(...)`: a pipe, not a directory
         # Each reading of the word's tildes, `_tilde_readings`, is a directory it may name, as a
@@ -8684,17 +8727,20 @@ def _followed_links(
         # shell has put each value in place: `d=a/b; ... "$d"/*`, and so is one a value puts
         # there, where the shell globs it, `_globbed`, and one a glob or `$(ls)` list gave,
         # `PICKED`; each field the shell splits a value into is an operand
-        fields = [
-            (field, picked)
-            for reading in _tilde_readings(token, parts, marked=True)
-            for unpicked, picked in map(
-                _unpicked, _spellings(reading, values, bases, before=False, picks=True)
-            )
-            for field in _fields(token, unpicked)
-        ]
+        fields: list[tuple[str, bool]] = []
+        for reading in _tilde_readings(token, parts, marked=True):
+            if reading[:start] != text[:start]:
+                raise NotReadOnly(f"{program} follows links below a flag a tilde rewrites: {text}")
+            fields += [
+                (field, picked)
+                for unpicked, picked in map(
+                    _unpicked, _spellings(reading[start:], values, bases, before=False, picks=True)
+                )
+                for field in _fields(cut, unpicked)
+            ]
         for pattern, picked in fields:
             spelled = _plain(pattern)
-            if not (picked or _globbed(token, spelled)):
+            if not (picked or _globbed(cut, spelled)):
                 directories.append(spelled)
                 continue
             if UNREAD_VALUE in spelled:
@@ -8703,7 +8749,9 @@ def _followed_links(
             if GLOB_AT_ANY_DEPTH.search(pattern) and depth:
                 depth = 0  # the literal directory holds the matches at any depth
             directories += _glob_matches(pattern, bases)
-    if not indexes and LINK_FOLLOWERS[program].get("default"):
+    # With no operand of its own, the reader reads `.`: a value attached to a flag, as grep's
+    # `--file=<patterns>`, is none
+    if not any(start == 0 for _, start in operands) and LINK_FOLLOWERS[program].get("default"):
         directories.append(".")
     roots: list[str] = []
     for directory in directories:

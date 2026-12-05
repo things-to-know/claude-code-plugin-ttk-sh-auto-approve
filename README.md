@@ -107,10 +107,13 @@ For example:
   anything below it: with `Read(//**/.env)`, `grep -r x <dir>` prompts once `<dir>` holds a
   `.env`, while `cat <dir>/a.txt` doesn't. The hook reads these rules from the project's files,
   your user settings and the managed settings, as for [`curl`](#the-list)
-- To find such a match, the hook looks below each link in the directory where a rule could match
-  below it, wherever the link leads, for every reader. So with a rule such as `Read(//**/.env)`,
-  which matches at any depth, a directory holding a link to a large tree, such as `/usr`, prompts
-  for `ls` and `grep -r` too, once the hook has looked at 50,000 entries
+- To find such a match, the hook looks below each link in the directory that leads into a
+  directory these rules add, where a rule could match below it, for every reader: a reader that
+  follows links, such as `grep -R`, reads there by every path. So with a rule such as
+  `Read(//**/.env)`, which matches at any depth, `ls` and `grep -r` of a directory prompt too
+  where it holds a link to a directory there that holds a `.env`, or to a tree there larger than
+  the 50,000 entries the hook looks at. Below a link that leads anywhere else, such as to `/usr`,
+  the hook doesn't look: `grep -R`, which follows it, prompts anyway
 - A deny rule doesn't stop git printing a file from a repository's history, such as with
   `git show HEAD~1:<file>`: in a worktree of the project's repository, those are objects the hook
   already lets git read for the project
