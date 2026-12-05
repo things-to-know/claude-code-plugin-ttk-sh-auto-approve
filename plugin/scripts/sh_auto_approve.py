@@ -51,11 +51,11 @@ where its hooks are, since either can name a program a read runs; see ``_check_g
 Tier 1 is a superset of the host's own built-in read-only set, because a pipeline is only
 useful if ``cut``, ``printf``, ``sort`` and ``tr`` are reachable inside it. It reads the
 ``gh api`` GETs, and flag by flag the ``gh`` subcommands ``GH_READ_SPECS`` lists:
-``pr view|list|diff|checks``, ``run list|view``, ``issue view|list``, ``repo view`` and
-``search issues|prs``. It refuses a ``--jq`` that reads the environment on every ``gh``
-subcommand. It also reads a ``curl`` GET of one URL on a site the project's
-``WebFetch(domain:HOST)`` allow rules list (``_check_curl``): the one approval that makes a
-network call.
+``pr view|list|diff|checks``, ``run list|view``, ``issue view|list``, ``repo view``,
+``search issues|prs|code`` and ``label list``. It refuses a ``--jq`` that reads the
+environment on every ``gh`` subcommand. It also reads a ``curl`` GET of one URL on a site the
+project's ``WebFetch(domain:HOST)`` allow rules list (``_check_curl``): the one approval that
+makes a network call.
 
 Tier 2 grants nothing new: each of those commands is one Claude Code would run with no
 prompt if it stood on its own, and the host already requires every sub-command of a
@@ -4164,6 +4164,10 @@ _GH_SEARCH_VALUED = (
     | {"--project", "--reactions", "--sort", "--state", "--team-mentions", "--updated"}
     | {"--visibility"}
 )
+# `gh search code` takes its query the same way, with flags of its own, and `gh label list`
+# takes no operand. Their lists are `gh search code --help` and `gh label list --help` as of
+# gh 2.89, the same as #193 lists for 2.104, minus `-w/--web` and `-t/--template`. An alias,
+# such as `gh label ls` or `gh pr ls`, would be a key of its own, and none is listed.
 GH_READ_SPECS: dict[tuple[str, str], tuple[frozenset[str], frozenset[str], int]] = {
     ("pr", "view"): (frozenset({"-c", "--comments"}), _GH_JSON_FLAGS, 1),
     ("pr", "list"): (
@@ -4211,6 +4215,18 @@ GH_READ_SPECS: dict[tuple[str, str], tuple[frozenset[str], frozenset[str], int]]
         | {"-B", "--base", "--checks", "-H", "--head", "--merged-at", "--review"}
         | {"--review-requested", "--reviewed-by"},
         GH_SEARCH_QUERY,
+    ),
+    ("search", "code"): (
+        frozenset(),
+        _GH_JSON_FLAGS
+        | {"--extension", "--filename", "--language", "-L", "--limit", "--match", "--owner"}
+        | {"--size"},
+        GH_SEARCH_QUERY,
+    ),
+    ("label", "list"): (
+        frozenset(),
+        _GH_JSON_FLAGS | {"-L", "--limit", "--order", "-S", "--search", "--sort"},
+        0,
     ),
 }
 
