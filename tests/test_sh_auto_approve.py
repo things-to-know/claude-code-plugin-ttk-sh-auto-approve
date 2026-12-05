@@ -71,8 +71,8 @@ from a command that prompted in a real session.
           RefusesBuiltinsThatRunAProgram, RefusesSessionScopedEnvironmentHandover,
           RefusesSessionScopedProgramDefinitions
     10  `cd`
-          ApprovesCdInsideTheRepository, RefusesCdTargetsThatOnlyLookInside,
-          RefusesADotDotAfterALinkOut
+          ApprovesCdInsideTheRepository, ApprovesCdIntoTheScratchpad,
+          RefusesCdTargetsThatOnlyLookInside, RefusesADotDotAfterALinkOut
     11  Allowlisted programs: flags and operands
           RefusesAllowlistedProgramsThatWrite, RefusesWritingFlagsBundledIntoAShortOption,
           RefusesOutputOperandsPastAnOptionTerminator, RefusesFindWritingPredicates,
@@ -2082,6 +2082,9 @@ class ReadsWhatARepositoryHasGitRun(Verdicts, unittest.TestCase):
                 self.assert_allowed(f"git -C {scratch}/clean status", "the control")
                 self.assert_no_opinion(f"git -C {scratch}/r status", "names a program")
                 self.assert_no_opinion(f"git -C {scratch}/r log -1", "the same")
+                # #100: a `cd` into the scratchpad runs git there, as `-C` does
+                self.assert_allowed(f"cd {scratch}/clean && git status", "the control, by cd")
+                self.assert_no_opinion(f"cd {scratch}/r && git status", "names a program")
 
     def test_a_repository_the_command_writes_in_the_scratchpad(self):
         """git was asked before the command ran, and a redirection the hook approves writes into
@@ -9124,6 +9127,73 @@ class ApprovesCdInsideTheRepository(Verdicts, unittest.TestCase):
     def test_the_rest_of_the_command_is_still_checked(self):
         self.assert_refused("cd docs && touch PWNED", "runs touch")
         self.assert_refused(f"cd '{hook.REPO_ROOT}' && rm -rf build/", "runs rm")
+
+
+class ApprovesCdIntoTheScratchpad(Verdicts, unittest.TestCase):
+    """#100: `_check_cd` measured a target against the project root alone, so a `cd` into the
+    session's scratchpad was refused outright, `cd outside the project`, though a read of the
+    same path was approved. A target that stays in the payload's `scratchpad_dir` once each link
+    is resolved, under both readings of a `..` after a link, is now accepted as one in the
+    project is, and the reads after it are placed from there.
+
+    In `a_project_below_home`, the scratchpad is `~/t/<session>/scratchpad`, holding `sub/f`,
+    `in` leading to `sub`, `k` to the home directory and `out` to `~/a/b/outside`, with another
+    session's beside it. Each refusal sits beside an approval under the same setup.
+    """
+
+    @contextlib.contextmanager
+    def _scratch(self):
+        with a_project_below_home() as project:
+            home = Path(os.environ["HOME"])
+            scratch, other = (home / "t" / name / "scratchpad" for name in (SESSION_ID, "other"))
+            (scratch / "sub").mkdir(parents=True)
+            other.mkdir(parents=True)
+            (scratch / "sub" / "f").write_text("x\n")
+            outside = project.parent / "outside"
+            outside.mkdir()
+            (outside / "f").write_text("x\n")
+            (scratch / "in").symlink_to("sub")
+            (scratch / "k").symlink_to(home)
+            (scratch / "out").symlink_to(outside)
+            with with_scratchpad_dir(str(scratch)):
+                yield scratch, other
+
+    def test_a_target_in_the_scratchpad(self):
+        with self._scratch() as (scratch, other):
+            for approved, refused in (
+                (f"cd {scratch} && ls", f"cd {other} && ls"),
+                (f"cd {scratch}/sub && grep -c x f", f"cd {scratch}/k && grep -c x .bashrc"),
+                (f"cd {scratch}/in && cat f", f"cd {scratch}/out && cat f"),
+                (f"cd {scratch}/sub/.. && ls", f"cd {scratch}/.. && ls"),
+                (f"cd -P {scratch}/in/.. && ls", f"cd -P {scratch}/out/.. && ls"),
+                (f"cd {scratch}/in/.. && ls", f"cd {scratch}/out/.. && ls"),
+                (f"cd {scratch} && grep -c x sub/f", f"cd {scratch} && grep -r PRIVATE ~/.ssh"),
+            ):
+                with self.subTest(approved=approved):
+                    self.assert_allowed(approved, "it stays in this session's scratchpad")
+                    self.assert_refused_outright(refused, "it doesn't")
+
+    def test_the_reads_after_it(self):
+        """A relative read is placed from the scratchpad and from the project, as after a `cd`
+        inside the project: one that climbs out of both is the rules', and so is any program
+        after a second `cd` out of it, which `_check_cd` measures from the project root."""
+        with self._scratch() as (scratch, _):
+            self.assert_allowed(f"cd {scratch}/sub && cat f", "the control")
+            self.assert_no_opinion(f"cd {scratch}/sub && cat ../../../../a/b/outside/f")
+            self.assert_allowed(f"cd {scratch} && cd ./sub && ls", "the control")
+            self.assert_refused(f"cd {scratch} && cd .. && ls", "the home directory's `t`")
+            self.assert_no_opinion(f"cd {scratch} && cd ./out && ls", "leads out of it")
+
+    def test_no_scratchpad_without_scratchpad_dir(self):
+        """A payload that names none, or one whose own path is a link (#79), puts none in reach.
+        The control: the same command with this session's."""
+        with self._scratch() as (scratch, _):
+            self.assert_allowed(f"cd {scratch} && ls", "the control")
+            with with_scratchpad_dir(None):
+                self.assert_refused_outright(f"cd {scratch} && ls", "the payload names none")
+            (scratch.parent / "link").symlink_to(scratch)
+            with with_scratchpad_dir(str(scratch.parent / "link")):
+                self.assert_refused_outright(f"cd {scratch.parent}/link && ls", "itself a link")
 
 
 @approvals_budgeted
