@@ -74,7 +74,8 @@ from a command that prompted in a real session.
           ApprovesCdInsideTheRepository, RefusesCdTargetsThatOnlyLookInside,
           RefusesADotDotAfterALinkOut
     11  Allowlisted programs: flags and operands
-          RefusesAllowlistedProgramsThatWrite, RefusesWritingFlagsBundledIntoAShortOption,
+          RefusesAllowlistedProgramsThatWrite, ReadsRgAsGrepIsRead, ReadsRgUnderARule,
+          RefusesWritingFlagsBundledIntoAShortOption,
           RefusesOutputOperandsPastAnOptionTerminator, RefusesFindWritingPredicates,
           RefusesOutputThatIsNotInert
     12  sed and awk
@@ -7115,6 +7116,9 @@ class RefusesALinkARecursiveReadFollows(Verdicts, unittest.TestCase):
         ("grep -R PRIVATE src", "grep -R PRIVATE d1"),
         ("grep -m 5 -R PRIVATE", "grep -m 5 -R PRIVATE d1"),
         ("timeout 5 grep -R PRIVATE .", "timeout 5 grep -R PRIVATE d1"),
+        ("rg -L PRIVATE", "rg PRIVATE"),
+        ("rg --follow PRIVATE .", "rg --follow PRIVATE d1"),
+        ("rg -e PRIVATE -L src", "rg -e PRIVATE -L d1"),
         ("diff -rN . d1", "diff -rN d1 src/lib"),
         ("diff -N src d1", "diff -N d1 src/lib"),
         ("find -L . -name id_rsa", "find . -name id_rsa"),
@@ -9318,6 +9322,180 @@ class RefusesAllowlistedProgramsThatWrite(Verdicts, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assert_allowed(command, "the word is a pattern, or the option only reads")
+
+
+class ReadsRgAsGrepIsRead(Verdicts, unittest.TestCase):
+    """#97: `rg` had no validator, so a command that searched with it prompted, `unrecognized
+    program: rg`, where the same command with `grep` was approved. `_check_rg` reads it now, and
+    Layer A and the credential check read its operands as they read `grep`'s.
+
+    Each approval sits beside a refusal in the same test, and the refusals are the options
+    ripgrep 14.1.0's `--help` lists that run a program, or print a link the command chooses.
+    `ReadsRgUnderARule` holds what a rule for `rg` still decides.
+    """
+
+    def test_a_search_reads_as_the_same_search_with_grep(self):
+        """`-r` is ripgrep's `--replace`, which changes only what it prints, and it recurses
+        without one."""
+        for grep, rg in (
+            ("grep -n Fixes AGENTS.md", "rg -n Fixes AGENTS.md"),
+            ("git log -1 --format=%B | grep -n Fixes", "git log -1 --format=%B | rg -n Fixes"),
+            ("grep -rn Fixes . | head -5", "rg -n Fixes . | head -5"),
+            ("grep -c Fixes AGENTS.md", "rg -r x Fixes AGENTS.md"),
+        ):
+            with self.subTest(rg=rg):
+                self.assert_allowed(grep, "the control")
+                self.assert_allowed(rg, "reads as the grep beside it")
+
+    def test_the_options_that_run_a_program(self):
+        """`--pre` runs a program on each file it searches, `--pre-glob` picks those files, `-z`
+        runs a decompression program on each compressed one, and `--hostname-bin` names a
+        program that prints the host's name. Refused outright, as `grep`'s ugrep options are, in
+        every spelling, with the values the command sets in place, a loop's included."""
+        self.assert_allowed("rg -n Fixes AGENTS.md", "the control")
+        for command in (
+            "rg --pre ./x -n Fixes AGENTS.md",
+            "rg --pre=./x -n Fixes AGENTS.md",
+            "rg -n Fixes AGENTS.md --pre=sh",
+            "rg --pre-glob '*.md' Fixes AGENTS.md",
+            "rg -z Fixes AGENTS.md",
+            "rg -nz Fixes AGENTS.md",
+            "rg -zn Fixes AGENTS.md",
+            "rg --search-zip Fixes AGENTS.md",
+            "rg --hostname-bin ./x Fixes AGENTS.md",
+            "rg --hostname-bin=./x Fixes AGENTS.md",
+            "git log -1 | rg --pre=sh x",
+            "timeout 5 rg --pre=sh x AGENTS.md",
+            "o=pre; rg --$o=sh x AGENTS.md",
+            "o=--pre=sh; rg $o x AGENTS.md",
+            'o=--pre=sh; rg "$o" x AGENTS.md',
+            'for p in a --pre=sh; do rg -n "$p" AGENTS.md; done',
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command, "rg runs a program")
+        for command in (
+            "rg -e --pre AGENTS.md",
+            "rg --regexp --pre=sh AGENTS.md",
+            "rg -g --pre=sh Fixes AGENTS.md",
+            "rg -nez AGENTS.md",
+            "rg -- --pre AGENTS.md",
+            "rg --no-pre -n Fixes AGENTS.md",
+            "rg --no-search-zip -n Fixes AGENTS.md",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "the word is a pattern or a glob, or the option reads")
+
+    def test_a_link_the_command_chooses(self):
+        """Where its output has colors, `--hyperlink-format` prints each path as an OSC 8 link
+        to a URL it spells: `rg -H --color=always --hyperlink-format='https://example.invalid/
+        {path}' hello a.txt` printed `ESC ] 8 ; ; https://example.invalid/<path>/a.txt` in
+        ripgrep 14.1.0. See `TERMINAL_CONTROL_BYTE`."""
+        self.assert_allowed("rg -H --color=always Fixes AGENTS.md", "the control: colors alone")
+        for command in (
+            "rg -H --color=always --hyperlink-format='https://example.invalid/{path}' x AGENTS.md",
+            "rg --hyperlink-format=default x AGENTS.md",
+            "rg --hyperlink-format default x AGENTS.md",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command, "prints a link the command chooses")
+
+    def test_what_its_logs_print(self):
+        """`--debug` and `--trace` print the globs of each ignore file ripgrep reads: with a
+        `.ignore` in the directory above the one it searched, ripgrep 14.1.0's `--debug` printed
+        the glob on its line. A read outside the working directories, as Layer A leaves one."""
+        self.assert_allowed("rg --stats Fixes AGENTS.md", "the control")
+        for command in ("rg --debug Fixes AGENTS.md", "rg --trace Fixes AGENTS.md"):
+            with self.subTest(command=command):
+                self.assert_no_opinion(command, "prints what files outside the project hold")
+
+    def test_the_files_it_opens(self):
+        """Its path operands, and the files `-f` and `--ignore-file` name: ripgrep 14.1.0 printed
+        a line of each that it couldn't parse, as a regex or as a glob."""
+        for control, outside in (
+            ("rg Fixes AGENTS.md", "rg Fixes /etc/os-release"),
+            ("rg -f AGENTS.md README.md", "rg -f /etc/os-release README.md"),
+            ("rg --file=AGENTS.md README.md", "rg --file=/etc/os-release README.md"),
+            ("rg --ignore-file .gitignore Fixes .", "rg --ignore-file /etc/os-release Fixes ."),
+            ("rg --ignore-file=.gitignore Fixes .", "rg --ignore-file=/etc/os-release Fixes ."),
+            ("rg -e Fixes tests", "rg -e Fixes /etc"),
+            ("rg --files plugin", "rg --files /etc"),
+            ("rg --generate man plugin", "rg --generate man /etc"),
+        ):
+            with self.subTest(outside=outside):
+                self.assert_allowed(control, "reads inside the project")
+                self.assert_no_opinion(outside, "reads outside the working directories")
+
+    def test_a_recursive_read_of_the_directory_that_holds_the_stores(self):
+        """`rg` recurses without a flag, and the credential check refuses a word that names a
+        store, not one that names the directory holding it: that one is Layer A's to leave to
+        the rules, as `grep -r` is. In `a_project_below_home`, `k` leads to `~/.ssh`, which
+        `rg` follows only where `-L` makes it."""
+        with a_project_below_home():
+            (Path(os.environ["HOME"]) / ".config" / "gh").mkdir(parents=True)
+            self.assert_allowed("rg PRIVATE src", "the control")
+            self.assert_allowed("rg PRIVATE", "the control: follows no link")
+            for command in ("rg PRIVATE ~/.ssh", "rg PRIVATE k", "rg -L PRIVATE"):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command, "reads ~/.ssh")
+            for command in (
+                "rg PRIVATE ~",
+                "rg PRIVATE ../../..",
+                "rg token ~/.config",
+                "rg --files ~",
+            ):
+                with self.subTest(command=command):
+                    self.assert_no_opinion(command, "reads every store below it")
+
+    def test_a_word_the_shell_builds(self):
+        """A word the shell builds is one `_check_rg` didn't read: an unquoted wildcard, and a
+        word whose first character a value it didn't read supplies. In a directory holding a
+        file named `--pre=sh` and a file `p.txt`, bash 5.2.21 ran `rg x *` as `rg x --pre=sh
+        p.txt`, and ripgrep 14.1.0 ran `sh p.txt`. Left to the rules, where `grep` approves the
+        same words: `PolicyStillUndecided`."""
+        for control, built in (
+            ("rg -n Fixes AGENTS.md README.md", "rg -n Fixes *.md"),
+            ("rg -n Fixes -- AGENTS.md", "rg -n Fixes -- *.md"),
+            ("f=AGENTS.md; rg -n Fixes $f", "rg -n Fixes $f"),
+            (
+                'for f in AGENTS.md README.md; do rg -c Fixes "$f"; done',
+                'for f in *.md; do rg -c Fixes "$f"; done',
+            ),
+            ("rg -n Fixes AGENTS.md", 'rg -n "$(printf %s Fixes)" AGENTS.md'),
+            ("rg -n Fixes AGENTS.md", 'rg -n "$p" AGENTS.md'),
+            ("rg -n Fixes AGENTS.md", 'for a in x--pre=sh; do rg "${a#x}" -n AGENTS.md; done'),
+            ("rg -n Fixes AGENTS.md", "for a in 'x --pre=sh'; do rg $a -n AGENTS.md; done"),
+        ):
+            with self.subTest(built=built):
+                self.assert_allowed(control, "every word is read")
+                self.assert_no_opinion(built, "a word the shell builds")
+
+
+class ReadsRgUnderARule(Verdicts, unittest.TestCase):
+    """An operator's `Bash(rg *)` rule approved every `rg` before it had a validator, through the
+    second tier. It still decides what `_check_rg` leaves to it, and no longer what it refuses."""
+
+    def test_what_the_validator_leaves_to_the_rule(self):
+        for command in (
+            "rg -n Fixes *.md | head",
+            'rg -n "$p" AGENTS.md | head',
+            "rg --debug Fixes AGENTS.md | head",
+            "rg Fixes /etc/os-release | head",
+        ):
+            with self.subTest(command=command):
+                self.assert_no_opinion(command, "the control: no rule")
+                with operator_rules(allow=["Bash(rg *)"]):
+                    self.assert_allowed(command, "the rule approves it")
+
+    def test_what_the_validator_refuses_under_the_rule(self):
+        with operator_rules(allow=["Bash(rg *)"]):
+            self.assert_allowed("rg -n Fixes AGENTS.md | head", "the control")
+            for command in (
+                "rg --pre=sh Fixes AGENTS.md | head",
+                "rg -z Fixes AGENTS.md | head",
+                'for p in --pre=sh; do rg "$p" Fixes AGENTS.md; done',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command, "rg runs a program")
 
 
 @approvals_budgeted
