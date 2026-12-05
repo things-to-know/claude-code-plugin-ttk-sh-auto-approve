@@ -184,6 +184,17 @@ insists on its own filename, symlink to this file rather than copying it.
   permission prompt, but shows the user a hook error.
 - **`gh`**
   - The hook reads `gh api` GETs itself
+  - And `gh api graphql`, a POST of a document that only queries (`_check_gh_graphql`): a
+    document can hold a mutation
+    - Each definition has to be a query or a fragment, read by GraphQL's grammar: a `mutation`
+      in a string, a comment or a selection set is data
+    - The lexer is strict, so that it ends a string or a comment where a server's lexer does:
+      no control character, escape the grammar doesn't list, or block string holding `"` or `\`
+    - No field with a value the hook didn't read: the shell's value can close a string and add
+      a mutation, and in a `-F` field, `@path` reads the file
+      - A value the command sets is read in its place (`_unread_words`)
+    - No `-F` document with a placeholder gh fills in from the repository
+      (`GH_FIELD_PLACEHOLDER`): git lets a branch's name hold `"` and `}`
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each

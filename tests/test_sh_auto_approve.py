@@ -88,8 +88,8 @@ from a command that prompted in a real session.
           RefusesGitPathsInAnEnclosingRepository, RefusesAwsCallsThatWriteOrExecute,
           RefusesAwsCallsThatPrintASecret, ApprovesGcloudHelpForABlockedVerb,
           RefusesGcloudCallsThatWriteLocallyOrExecute, RefusesGhApiCallsThatWriteOrLeak,
-          ApprovesReadOnlyGhSubcommands, RefusesGhFlagsThatOpenOrWait, ReadsGhSearchQueries,
-          RefusesGhJqThatReadsTheEnvironment
+          ReadsGhGraphqlQueries, ApprovesReadOnlyGhSubcommands, RefusesGhFlagsThatOpenOrWait,
+          ReadsGhSearchQueries, RefusesGhJqThatReadsTheEnvironment
     14  The operator's own rules: the second tier
           OperatorRules, OperatorRuleFileRobustness, ARepresentativeRuleFile,
           AppliesOnlyTheProjectFilesClaudeCodeApplies
@@ -11008,9 +11008,10 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
         self.assert_refused("gh api -X GET search/code --field q=@-")
 
     def test_another_host_or_a_non_rest_endpoint(self):
+        """`graphql` is read by its own class below, `ReadsGhGraphqlQueries`."""
         self.assert_refused("gh api https://example.com/x")
         self.assert_refused("gh api --hostname example.com repos/o/r")
-        self.assert_refused("gh api graphql -f query='{viewer{login}}'", "mutations live here")
+        self.assert_refused("gh api graphql -f query='mutation{addStar{x}}'", "mutations live here")
 
     def test_what_can_print_or_override(self):
         self.assert_refused("gh api -H 'X-HTTP-Method-Override: DELETE' repos/o/r")
@@ -11053,6 +11054,217 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             hook._classify("gh release view v1 -R o/r --json name")
         with operator_rules(allow=["Bash(gh release view *)"]):
             self.assert_allowed("gh release view v1 -R o/r --json name")
+
+
+class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
+    """`gh api graphql` posts a document, which can hold a mutation, so the hook reads it (#102):
+    a POST whose document only queries. Some reads are only in GraphQL, such as whether a review
+    thread is resolved. Each refusal sits beside a control approved under the same setup, and is
+    outright, as for every `gh api` call the hook doesn't approve."""
+
+    def test_the_reads_that_prompted(self):
+        """Their shapes, from the sessions #102 counts: review threads and whether each is
+        resolved, an issue's edits, several issues through aliases, and a search."""
+        for command in (
+            (
+                'gh api graphql -f query=\'query { repository(owner: "o", name: "r") {'
+                " pullRequest(number: 3) { reviewThreads(first: 50) { nodes { isResolved"
+                " comments(first: 1) { nodes { body } } } } } } }'"
+            ),
+            (
+                'gh api graphql -F n=89 -f query=\'query($n: Int!) { repository(owner: "o",'
+                ' name: "r") { issue(number: $n) { userContentEdits(first: 10) { nodes { diff } } }'
+                " } }'"
+            ),
+            (
+                'gh api graphql -f query=\'{ repository(owner: "o", name: "r") {'
+                " a: issue(number: 1) { title } b: issue(number: 2) { title } } }'"
+            ),
+            (
+                'gh api graphql -f query=\'{ search(query: "repo:o/r is:open", type: ISSUE,'
+                " first: 5) { issueCount } }' --jq '.data.search.issueCount'"
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command)
+
+    def test_a_query_in_each_form_is_approved(self):
+        for command in (
+            "gh api graphql -f query='{ viewer { login } }'",
+            "gh api graphql --raw-field 'query=query Q { viewer { login } }'",
+            "gh api graphql -F query='query { viewer { login } }'",
+            "gh api graphql --field='query=query { viewer { login } }' -f operationName=Q",
+            "gh api graphql -X POST -f query='{ viewer { login } }'",
+            (
+                'gh api graphql -f query=\'query Q($a: T = {b: [1, -2.5e3]}) @d(e: "f") @g'
+                " { ...F ... on User { login } } fragment F on Query @h { viewer { id } }'"
+            ),
+            (
+                "gh api graphql --paginate --slurp -f query='query($endCursor: String) { viewer {"
+                " repositories(first: 100, after: $endCursor) { nodes { name }"
+                " pageInfo { hasNextPage endCursor } } } }'"
+            ),
+            "gh api graphql -f query='# the threads\n{ viewer { login } }'",
+            "gh api graphql -H 'Accept: application/vnd.github+json' -f query='{ viewer { id } }'",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command)
+
+    def test_a_word_is_data_where_no_definition_starts(self):
+        """In a string, a comment, a selection set or an operation's name, `mutation` starts
+        no operation."""
+        for command in (
+            (
+                'gh api graphql -f query=\'{ search(query: "mutation", type: ISSUE, first: 1)'
+                " { issueCount } }'"
+            ),
+            "gh api graphql -f query='{ a(b: \"} mutation { c\") { d } }'",
+            'gh api graphql -f query=\'{ a(b: """} mutation { c""") { d } }\'',
+            "gh api graphql -f query='{ a(b: \"x\\\\\") mutation { c } }'",
+            "gh api graphql -f query='# mutation { c }\n{ viewer { login } }'",
+            "gh api graphql -f query='query mutation { viewer { login } }'",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command)
+
+    def test_a_definition_that_is_not_a_query_is_refused(self):
+        self.assert_allowed("gh api graphql -f query='query a { viewer { login } }'", "the control")
+        for command in (
+            "gh api graphql -f query='mutation { addStar(input: {starrableId: \"x\"}) { x } }'",
+            "gh api graphql -f query='subscription { x }'",
+            "gh api graphql -f query='query a { viewer { login } } mutation b { addStar { x } }'",
+            "gh api graphql -f query='fragment F on Query { x } mutation { addStar { x } }'",
+            "gh api graphql -f query='# x\nmutation { addStar { x } }'",
+            "gh api graphql -f query='# x\rmutation { addStar { x } }'",
+            "gh api graphql -f query='{ a(b: \"\\\\\") } mutation { addStar { x } }'",
+            "gh api graphql -f query='{ a } } mutation { addStar { x } }'",
+            "gh api graphql -f query='query ($a: T = {b: 1}) mutation { addStar { x } }'",
+            "gh api graphql -f query='query @a mutation { addStar { x } }'",
+            "gh api graphql -f query='\"x\" mutation { addStar { x } }'",
+            "gh api graphql -f query='schema { query: Q }'",
+            "gh api graphql -f query='query Q'",
+            "gh api graphql -f query=''",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_a_document_a_lexer_may_read_another_way_is_refused(self):
+        """Read strictly, so that a string or a comment ends where the server's lexer ends it:
+        a line or paragraph separator, or a control character, can end a comment for one
+        lexer and not for another, and so can an escape the grammar doesn't list, or a quote
+        or a backslash in a block string, end a string."""
+        self.assert_allowed(
+            'gh api graphql -f query=\'{ a(b: "x\\u0041\\n", c: """x y""") { d } }\'',
+            "the control",
+        )
+        for command in (
+            "gh api graphql -f query='# x\u2028mutation { addStar { x } }'",
+            "gh api graphql -f query='# x\u0085mutation { addStar { x } }'",
+            "gh api graphql -f query='# x\x0bmutation { addStar { x } }'",
+            "gh api graphql -f query='{ a(b: \"x\\u{41}\") { d } }'",
+            "gh api graphql -f query='{ a(b: \"x\\q\") { d } }'",
+            "gh api graphql -f query='{ a(b: \"x\ny\") { d } }'",
+            'gh api graphql -f query=\'{ a(b: """x"y""") { d } }\'',
+            'gh api graphql -f query=\'{ a(b: """x\\"""y""") { d } }\'',
+            "gh api graphql -f query='\ufeff{ viewer { login } }'",
+            "gh api graphql -f query='{ a(b: 01, c: 1x) { d } }'",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_the_call_is_a_post_of_one_document(self):
+        """gh 2.89.0 posts `query` and `operationName` at the top and the other fields as
+        variables only for the endpoint spelled `graphql`; `-X GET` sends them as the URL's
+        query; `query[x]` is the same key, nested."""
+        self.assert_allowed("gh api graphql -f query='{ viewer { login } }'", "the control")
+        for command in (
+            "gh api graphql -X GET -f query='{ viewer { login } }'",
+            "gh api graphql --method=PUT -f query='{ viewer { login } }'",
+            "gh api graphql -X POST -f query='{ viewer { login } }' -X DELETE",
+            "gh api graphql --input q.json",
+            "gh api graphql -f query='{ viewer { login } }' --input q.json",
+            "gh api graphql -F query=@q.graphql",
+            "gh api graphql --field query=@-",
+            "gh api graphql -f query='{ viewer { login } }' -F n=@AGENTS.md",
+            "gh api graphql -f query='{ viewer { login } }' -f query='{ viewer { id } }'",
+            "gh api graphql -f query='{ viewer { login } }' -f 'query[]=x'",
+            "gh api graphql -f n=1",
+            "gh api graphql",
+            "gh api /graphql -f query='{ viewer { login } }'",
+            "gh api GraphQL -f query='{ viewer { login } }'",
+            "gh api graphql/ -f query='{ viewer { login } }'",
+            "gh api graphql repos/o/r -f query='{ viewer { login } }'",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_a_document_gh_fills_in_is_refused(self):
+        """gh fills `{owner}`, `{repo}` and `{branch}`, and `:owner`, `:repo` and `:branch`, into
+        a `-F` field from the repository: on a branch named `p"}mutation{x`, gh 2.89.0 posted
+        `{ a(b: "p"}mutation{x") { c } }`. Not into a `-f` field, nor as a variable's value."""
+        for control in (
+            "gh api graphql -f query='{ a(b: \"{branch}\") { c } }'",
+            "gh api graphql -F query='{ a(b: \"branch\") { c } }'",
+            "gh api graphql -F b='{branch}' -F query='query($b: String) { a(b: $b) { c } }'",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            "gh api graphql -F query='{ a(b: \"{branch}\") { c } }'",
+            "gh api graphql --field 'query={ a(b: \":branch\") { c } }'",
+            'gh api graphql -F query=\'{ a(o: "{owner}", r: "{repo}") { c } }\'',
+            "gh api graphql -F query='{ a(b: \"x:repo\") { c } }'",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_a_value_the_hook_did_not_read_is_refused(self):
+        """The shell's value can close a string in the document and add a mutation, and in a
+        `-F` field, `@path` reads the file. A value the command sets is read in its place, each
+        value of a loop's list."""
+        self.assert_allowed(
+            'for n in 1 2; do gh api graphql -F "n=$n"'
+            " -f query='query($n: Int!) { viewer { login } }'; done",
+            "each value is read",
+        )
+        self.assert_allowed(
+            'for q in x y; do gh api graphql -f query="{ search(query: \\"$q\\") { issueCount } }";'
+            " done",
+            "each value is read in the document",
+        )
+        for command in (
+            'gh api graphql -f query="$q"',
+            'gh api graphql -f query="{ search(query: \\"$q\\") { issueCount } }"',
+            'gh api graphql -f query="$(cat q.graphql)"',
+            "gh api graphql -f query='{ viewer { login } }' -F \"n=$n\"",
+            "gh api graphql -f query='{ viewer { login } }' -f \"n=$n\"",
+            "gh api graphql -f query='{ viewer { login } }' -F \"n=${n:-1}\"",
+            (
+                'for n in 1 @AGENTS.md; do gh api graphql -F "n=$n"'
+                " -f query='query($n: Int!) { viewer { login } }'; done"
+            ),
+            (
+                "for q in x '\") { x } } mutation { addStar { x } } #'; do gh api graphql"
+                ' -f query="{ search(query: \\"$q\\") { issueCount } }"; done'
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_the_other_flags_are_read_as_for_a_rest_get(self):
+        self.assert_allowed(
+            "gh api graphql -f query='{ viewer { login } }' --jq '.data.viewer.login'",
+            "the control",
+        )
+        for command in (
+            "gh api graphql -f query='{ viewer { login } }' --jq '$ENV.GH_TOKEN'",
+            "gh api graphql -f query='{ viewer { login } }' --jq \".x | $f\"",
+            "gh api graphql -f query='{ viewer { login } }' -H 'X-HTTP-Method-Override: PUT'",
+            "gh api graphql -f query='{ viewer { login } }' --hostname example.com",
+            "gh api graphql -f query='{ viewer { login } }' --verbose",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
 
 
 class ApprovesReadOnlyGhSubcommands(Verdicts, unittest.TestCase):
