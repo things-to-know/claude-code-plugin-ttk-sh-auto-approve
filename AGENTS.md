@@ -99,6 +99,12 @@ insists on its own filename, symlink to this file rather than copying it.
   - A reader that follows links while it recurses, such as `grep -R`, reads where they lead
     - Both layers walk its directory operands for links (`LINK_FOLLOWERS`), every entry,
       ignore files or not
+      - And one attached to its flag, as diff's `--from-file=<dir>`, cut where the read scope
+        cuts it
+        - Only for a flag the reader's table lists as taking a file: a value attached to another,
+          as `--color=always`, names nothing it reads
+        - At a cost: a file flag the shell rewrites, as `'--from-file=<dir>'`, can't be cut there,
+          and is refused outright
     - Past `MAX_WALKED_ENTRIES` the command is refused outright, under any rule
     - Behind `xargs`, `find -exec` or `parallel`, no word names what it reads: refused outright
     - An operand below a value the hook didn't read isn't walked: the residual of `grep -r x "$d"`

@@ -5380,7 +5380,9 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
 
     def test_an_attached_path_that_cannot_be_cut_from_its_flag(self):
         """The path is checked as the token after the flag, so the flag has to be written
-        out. Quoted together with its path, it is not split, and a rule decides."""
+        out. Quoted together with its path, it is not split, and a rule decides: for a file flag
+        of a reader that follows links, as diff's `--from-file`,
+        `RefusesALinkARecursiveReadFollows` refuses it outright, a directory it can't walk."""
         self.assert_refused("diff '--from-file=AGENTS.md' README.md", "flag and path in one quote")
         self.assert_allowed("diff --from-file='AGENTS.md' README.md", "only the path quoted")
         self.assert_refused("diff --from-file=~/notes.md AGENTS.md", "the home directory")
@@ -7181,6 +7183,47 @@ class RefusesALinkARecursiveReadFollows(Verdicts, unittest.TestCase):
             self.assert_refused_outright("ln -s ~ d1/j && grep -R PRIVATE d1", "reads ~/.ssh")
             self.assert_allowed("ln -s d1 j && grep -R one j", "the control")
             self.assert_refused_outright("ln -s src j && grep -R PRIVATE j", "src/lib2 leads out")
+
+    def test_a_directory_attached_to_its_flag(self):
+        """diff's `--from-file=<dir>` and `--to-file=<dir>` read the directory as a word of its
+        own does, and weren't walked: `diff -rN --from-file=src d1` printed `src/lib2/id_rsa`. The
+        directory is now cut where `_check_read_scope` cuts it, and is walked; `d3/s` leads to
+        `~/.ssh/id_rsa`. A value attached to a flag is no operand of the reader's own, so grep
+        still reads `.` beside `--file=<patterns>`."""
+        with self._project() as (project, home):
+            (project / "d3").mkdir()
+            (project / "d3" / "s").symlink_to(home / ".ssh" / "id_rsa")
+            for refused, control in (
+                ("diff -rN --from-file=src d1", "diff -rN --from-file=d1 src/lib"),
+                ("diff -rN --to-file=src d1", "diff -rN --to-file=d1 src/lib"),
+                ("diff -rN --from-file='src' d1", "diff -rN --from-file='d1' src/lib"),
+                (
+                    "diff -rN --from-file=~/a/b/proj/src d1",
+                    "diff -rN --from-file=~/a/b/proj/d1 src/lib",
+                ),
+                ("diff -N --from-file=d3 d1", "diff -N --from-file=d1 src/lib"),
+                ("grep -R PRIVATE --file=README.md", "grep -R PRIVATE --file=README.md d1"),
+            ):
+                with self.subTest(refused=refused):
+                    self.assert_refused_outright(refused, "reads ~/.ssh through a link")
+                    self.assert_allowed(control, "follows no link to it")
+            with operator_rules(allow=["Bash(diff *)"]):
+                self.assert_refused("diff -rN --from-file=src d1", "the rule approves it")
+                self.assert_allowed("diff -rN --from-file=d1 src/lib", "the rule approves it")
+                # The cost: a flag the shell rewrites, which can't be cut where the text is, is
+                # refused outright, wherever the directory leads
+                self.assert_refused("diff -rN '--from-file=d1' src/lib", "can't be cut")
+                self.assert_allowed("diff -rN --no-dereference '--from-file=d1' src/lib")
+                # Only a flag the table lists as taking a file: a value attached to another
+                # names nothing diff reads, and is left to the read scope, as before
+                for command in (
+                    "diff -rN '--color=always' d1 src/lib",
+                    "diff '--tabsize=8' d1 src/lib",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the rule approves it")
+                self.assert_refused("diff -rN '--color=always' src d1", "it reads ~/.ssh")
+            self.assert_no_opinion("diff -rN '--color=always' d1 src/lib", "the read scope's")
 
     def test_an_operand_the_shell_builds(self):
         """A value the command sets, and a wildcard's matches, are walked. One this module
