@@ -141,6 +141,11 @@ repository sets in its own config, and where its hooks are:
 - `core.sshCommand`, `core.gitProxy` and `remote.<name>.uploadpack` only leave the commands that
   contact a remote, `git ls-remote` and `git remote show`
 - A `post-index-change` hook, which `git status` runs, leaves every git command there too
+- In a command that also writes into the session's scratchpad, any git command whose repository
+  may be there: the write comes before git reads its repository, and may make one
+  - Or may complete one, as a `.git` in your project whose `commondir` leads into the scratchpad
+  - Or may write a file the repository's config includes: `include.path` leaves such a command to
+    your rules, wherever it points
 - Your own config is trusted: `~/.gitconfig`, the system's, and what the environment sets
   - But for a `core.hooksPath` it sets to a relative path, which names a directory of each
     repository: the hook reads that directory as the repository's own

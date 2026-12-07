@@ -65,14 +65,15 @@ from a command that prompted in a real session.
           ResolvesThroughALinkTheCommandMakes, RefusesALinkARecursiveReadFollows,
           RefusesACredentialStoreAWildcardOrABaseReaches, ReadsWhatAWildcardMatches,
           ReadsAValueOnlyWhereTheShellHoldsIt, ReadsATildeAsEachShellExpandsIt,
-          RefusesAScratchPathThroughALinkOut, RefusesEgressThroughAnApprovedProgram
+          RefusesAScratchPathThroughALinkOut, ApprovesAMkdirOrTouchInTheScratchpad,
+          RefusesEgressThroughAnApprovedProgram
      9  Program identity, environment, and session state
           RefusesControlOfTheEnvironmentAndTheProgram, StripsTheWrapperTheHostStrips,
           RefusesBuiltinsThatRunAProgram, RefusesSessionScopedEnvironmentHandover,
           RefusesSessionScopedProgramDefinitions
     10  `cd`
-          ApprovesCdInsideTheRepository, RefusesCdTargetsThatOnlyLookInside,
-          RefusesADotDotAfterALinkOut
+          ApprovesCdInsideTheRepository, ApprovesCdIntoTheScratchpad,
+          RefusesCdTargetsThatOnlyLookInside, RefusesADotDotAfterALinkOut
     11  Allowlisted programs: flags and operands
           RefusesAllowlistedProgramsThatWrite, RefusesWritingFlagsBundledIntoAShortOption,
           RefusesOutputOperandsPastAnOptionTerminator, RefusesFindWritingPredicates,
@@ -1695,8 +1696,8 @@ class ReadsTheRemotesARepositoryConfigures(Verdicts, unittest.TestCase):
         a repository `sub` whose `origin` is the session's repository, by path; in layout 2 the
         project is the repository. In both, `cd sub && git ls-remote origin` is no opinion, and
         `cd ./sub`, never looked up in `CDPATH`, is the control. A `cd` counts wherever it
-        stands, after git too, as it does for the read scope. The read scope doesn't place such a
-        target, so `cd sub && git log -1` is approved: the gap #118 records."""
+        stands, after git too, as it does for the read scope. The read scope places such a target
+        below `UNREAD_VALUE` as well, so `cd sub && git log -1` is no opinion too (#118)."""
         with remotes_configured(self.ORIGIN, nested=True) as repository:
             (repository / "sub").mkdir()
             parent = repository.parent
@@ -1712,13 +1713,12 @@ class ReadsTheRemotesARepositoryConfigures(Verdicts, unittest.TestCase):
                     ) as run:
                         # The reason names `CDPATH`, and the spelling it never redirects
                         with self.assertRaisesRegex(
-                            hook.NoOpinion, r"CDPATH.*: \$CDPATH/sub; .* \./<dir> "
+                            hook.NoOpinion, r": \$CDPATH/sub, where CDPATH .* \./<dir> "
                         ):
                             hook._classify("cd sub && git ls-remote origin")
-                        # A value the module didn't read is `$`, as `_unvouched_directory` says
                         with (
                             operator_rules(allow=["Bash(pushd *)"]),
-                            self.assertRaisesRegex(hook.NoOpinion, r": \$CDPATH/sub\$; "),
+                            self.assertRaises(hook.NoOpinion),
                         ):
                             hook._classify('pushd "sub$x" && git ls-remote origin')
                         run.assert_not_called()  # decided before git runs in `sub`, or anywhere
@@ -1726,10 +1726,11 @@ class ReadsTheRemotesARepositoryConfigures(Verdicts, unittest.TestCase):
                     self.assert_allowed("cd ./sub && git ls-remote origin", "the control")
                     self.assert_no_opinion("git ls-remote origin && cd sub && ls", "after git")
                     self.assert_allowed("git ls-remote origin && cd ./sub && ls", "its control")
-                    self.assert_allowed("cd sub && git log -1", "the gap #118 records")
-                    # Through `-C .` too: its run bases keep the `CDPATH` entry for the remote
-                    # check, and the read scope, as without `-C`, doesn't place it
-                    self.assert_allowed("cd sub && git -C . log -1", "as without -C: #118")
+                    self.assert_no_opinion("cd sub && git log -1", "where git runs, #118")
+                    self.assert_allowed("cd ./sub && git log -1", "its control")
+                    # Through `-C .` too
+                    self.assert_no_opinion("cd sub && git -C . log -1", "as without -C")
+                    self.assert_allowed("cd ./sub && git -C . log -1", "its control")
                     self.assert_no_opinion("cd sub && git -C . ls-remote origin", "as without -C")
 
     def test_a_directory_outside_the_read_roots_is_not_asked(self):
@@ -2082,6 +2083,196 @@ class ReadsWhatARepositoryHasGitRun(Verdicts, unittest.TestCase):
                 self.assert_allowed(f"git -C {scratch}/clean status", "the control")
                 self.assert_no_opinion(f"git -C {scratch}/r status", "names a program")
                 self.assert_no_opinion(f"git -C {scratch}/r log -1", "the same")
+                # #100: a `cd` into the scratchpad runs git there, as `-C` does
+                self.assert_allowed(f"cd {scratch}/clean && git status", "the control, by cd")
+                self.assert_no_opinion(f"cd {scratch}/r && git status", "names a program")
+
+    def test_a_repository_the_command_writes_in_the_scratchpad(self):
+        """git was asked before the command ran, and a redirection the hook approves writes into
+        the scratchpad first: with `.git/objects` and `.git/refs` there, as the `Write` tool makes
+        them, `printf` of a `HEAD` and of a `config` that sets `core.fsmonitor`, then `git -C
+        <scratch> status`, made git 2.43.0 run the program. So in a command that writes there,
+        wherever the write stands, git is no opinion where it may find its repository there. Each
+        beside the same git command with no write, or with git where it finds none there."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            (scratch / ".git" / "objects").mkdir(parents=True)
+            (scratch / ".git" / "refs").mkdir()
+            git_directory_at(scratch / "clean" / ".git", self.PLAIN)
+            head = f"printf 'ref: refs/heads/main\\n' > {scratch}/.git/HEAD"
+            with with_scratchpad_dir(str(scratch)):
+                for approved, no_opinion in (
+                    (f"git -C {scratch} status", f"{head}; git -C {scratch} status"),
+                    (f"git -C {scratch} status", f"git -C {scratch} status; {head}"),
+                    (
+                        f"git -C {scratch}/clean log -1",
+                        f"for i in 1 2; do git -C {scratch}/clean log -1; {head}; done",
+                    ),
+                    (
+                        f"git -C {scratch}/clean log -1",
+                        f"git -C {scratch}/clean log -1 > {scratch}/log.txt",
+                    ),
+                    (
+                        f"git status > {scratch}/st.txt",
+                        f"git -C {scratch}/clean status > {scratch}/st.txt",
+                    ),
+                    (
+                        f'echo "$(git -C {scratch}/clean status)"',
+                        f'echo "$(git -C {scratch}/clean status)" > {scratch}/out.txt',
+                    ),
+                ):
+                    with self.subTest(no_opinion=no_opinion):
+                        self.assert_allowed(approved, "no write, or git finds no repository there")
+                        self.assert_no_opinion(no_opinion, "the write may come first")
+
+    def test_a_git_directory_the_write_may_complete(self):
+        """git skips a `.git` that isn't a git directory yet and reports the repository above
+        it, so `git rev-parse` names the project's, and a `mkdir` in the scratchpad can make
+        the one below valid: a `commondir` into the scratchpad, a `.git` that leads there, a
+        link for `objects`, and a bare directory whose `commondir` leads there. So each is read,
+        valid or not. Each beside the same command with no write, and the write beside git in a
+        directory with no pointer, both approved."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            (project / "clean").mkdir()
+            (project / "common" / ".git").mkdir(parents=True)
+            (project / "common" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (project / "common" / ".git" / "commondir").write_text(f"{scratch}/c\n")
+            (project / "link").mkdir()
+            (project / "link" / ".git").symlink_to(scratch / "g")
+            (project / "objects" / ".git" / "refs").mkdir(parents=True)
+            (project / "objects" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (project / "objects" / ".git" / "objects").symlink_to(scratch / "o")
+            (project / "bare").mkdir()
+            (project / "bare" / "HEAD").write_text("ref: refs/heads/main\n")
+            (project / "bare" / "commondir").write_text("../../scratch/scratchpad/b\n")
+            write = f"echo x > {scratch}/y"
+            config = f"printf '[core]\\n\\tfsmonitor = x\\n' > {scratch}/c/config"
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed(f"{write}; git -C clean status", "no pointer into it")
+                for directory in ("common", "link", "objects", "bare"):
+                    with self.subTest(directory=directory):
+                        self.assert_allowed(f"git -C {directory} status", "no write")
+                        self.assert_no_opinion(f"{write}; git -C {directory} status")
+                        self.assert_no_opinion(f"git -C {directory} log -1; {write}", "a loop")
+                # The review's chain, with the `mkdir` the hook approves (#121)
+                make = f"mkdir -p {scratch}/c/objects {scratch}/c/refs"
+                self.assert_allowed(f"{make} && {write} && git -C clean status", "the control")
+                self.assert_no_opinion(f"{make} && {config} && git -C common status")
+                self.assert_no_opinion(f"{make} && {config} && cd ./common && git status")
+
+    def test_a_pointer_as_git_reads_it(self):
+        """git takes a `commondir`, or a `.git` file's path after exactly `gitdir: `, whole, less
+        its trailing line endings and up to a NUL, and places one that doesn't start with `/` from
+        the git directory, or the `.git` file's directory. `_git_pointer` stripped both ends, and
+        skipped a long file or a control character, so git 2.43.0 took a common directory of the
+        scratchpad that the walk didn't: a leading space, a slash after it, and a directory ` `
+        to climb out of; 4100 slashes in front of its path; a control character in it; and a
+        `.git` file whose `gitdir:` the hook read as `/realrepo`. A file the hook won't read whole
+        is no opinion. Each beside the same git with no write, and the write beside git in a
+        directory with no pointer, both approved."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            (project / "clean").mkdir()
+            common = {
+                "space": " /" + os.path.relpath(scratch / "c", project / "space" / ".git" / " "),
+                "long": "/" * 4100 + str(scratch / "c").lstrip("/"),
+                "control": f"{scratch}/c\x01",
+                "nul": f"{scratch}/c\0/../../../outside",
+                "huge": f"{scratch}/c" + "\n" * 20_000,  # past `GIT_FILE_SIZE_CAP`
+            }
+            for name, text in common.items():
+                (project / name / ".git" / " ").mkdir(parents=True)
+                (project / name / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+                (project / name / ".git" / "commondir").write_text(text + "\n")
+            (project / "gitdir" / " ").mkdir(parents=True)
+            git_directory_at(project / "real")
+            (project / "real" / "config").symlink_to(scratch / "cfg")
+            (project / "gitdir" / ".git").write_text("gitdir:  /../../real\n")
+            write = f"echo x > {scratch}/y"
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed(f"{write}; git -C clean status", "no pointer into it")
+                for directory in (*common, "gitdir"):
+                    with self.subTest(directory=directory):
+                        self.assert_allowed(f"git -C {directory} status", "no write")
+                        self.assert_no_opinion(f"{write}; git -C {directory} status")
+                        self.assert_no_opinion(f"cd ./{directory} && {write} && git status")
+
+    def test_an_include_the_command_may_write(self):
+        """git lists the keys of a file an include names only once the file is there, so in a
+        command that writes into the scratchpad, `include.path` is no opinion wherever it
+        points: with `include.path = <scratch>/inc`, `printf` of a `core.fsmonitor` there, then
+        `git -C <repository> status`, made git 2.43.0 run the program. Each beside the same
+        command in a repository with no include, and git with no write, both approved."""
+        with remotes_configured(self.PLAIN) as project:
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            git_directory_at(project / "clean" / ".git", self.PLAIN)
+            (project / "elsewhere.gitconfig").write_text("[user]\n\tname = B\n")
+            for name, path in (("into", f"{scratch}/inc"), ("out", "../../elsewhere.gitconfig")):
+                git_directory_at(
+                    project / name / ".git", f"{self.PLAIN}[include]\n\tpath = {path}\n"
+                )
+            write = f"printf '[core]\\n\\tfsmonitor = x\\n' > {scratch}/inc"
+            with with_scratchpad_dir(str(scratch)):
+                for name in ("into", "out"):
+                    with self.subTest(name=name):
+                        self.assert_allowed(f"git -C {name} status", "no write")
+                        self.assert_allowed(f"{write} && git -C clean status", "no include")
+                        self.assert_no_opinion(f"{write} && git -C {name} status")
+
+    def test_a_redirection_into_the_scratchpad_reads_the_command_once(self):
+        """A redirection into the scratchpad is known before any segment is read, wherever it
+        stands, so the command is read once, and git asked once from each directory: where its
+        keys are, where its hooks are, and where its repository is."""
+        with (
+            remotes_configured(self.PLAIN) as project,
+            unittest.mock.patch.object(
+                hook, "_run_git_uncached", wraps=hook._run_git_uncached
+            ) as run,
+        ):
+            scratch = project.parent / "scratch" / "scratchpad"
+            scratch.mkdir(parents=True)
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed("git -C ./ log -1", "the control")
+                self.assertEqual(2, run.call_count, "the keys and the hooks")
+                run.reset_mock()
+                self.assert_allowed(f"git -C ./ log -1 > {scratch}/x", "the write is known first")
+                self.assertEqual(3, run.call_count, "and where the repository is")
+                run.reset_mock()
+                self.assert_allowed(
+                    f'echo "$(git -C ./ log -1)" > {scratch}/x', "a substitution, read later"
+                )
+                self.assertEqual(3, run.call_count, "the same")
+                run.reset_mock()
+                self.assert_allowed(
+                    f'git -C ./ log -1; echo "$(echo x > {scratch}/y)"', "a write after git"
+                )
+                self.assertEqual(3, run.call_count, "the same")
+                # #121: a `mkdir` or `touch` is read with its segment, so one after git has the
+                # command read again, git asked anew: 2 runs, then 3
+                run.reset_mock()
+                self.assert_allowed(f"touch {scratch}/y; git -C ./ log -1", "a touch before git")
+                self.assertEqual(3, run.call_count, "read once")
+                run.reset_mock()
+                self.assert_allowed(f"git -C ./ log -1; touch {scratch}/y", "a touch after git")
+                self.assertEqual(5, run.call_count, "read again")
+
+    def test_a_git_directory_in_the_scratchpad(self):
+        """A worktree finds its repository through its `.git`, which may lead into the scratchpad
+        from anywhere: here the scratchpad holds the repository whose worktree is the project.
+        The control: the same write, with the scratchpad elsewhere."""
+        with remotes_configured(self.PLAIN, worktree=True) as project:
+            write = f"git status > {project.parent}/main/st.txt"
+            with with_scratchpad_dir(str(project.parent / "main")):
+                self.assert_allowed("git status", "no write")
+                self.assert_no_opinion(write, "the repository's git directory is in it")
+            scratch = project.parent / "scratchpad"
+            scratch.mkdir()
+            with with_scratchpad_dir(str(scratch)):
+                self.assert_allowed(f"git status > {scratch}/st.txt", "the control")
 
     def test_where_there_is_no_repository(self):
         with (
@@ -2478,7 +2669,7 @@ class MatchesTheHostsOwnCaution(Verdicts, unittest.TestCase):
             ("tail [-]f x", "tail -n 5 x"),
             ("date [-]s 2020-01-01", "date +%s"),
             ("jq e* f.json", "jq . f.json"),
-            ("cd d*", "cd docs"),
+            ("cd d*", "cd ./docs"),
             ("gh api [-]XPOST repos/a/b/issues", "gh api repos/a/b/issues"),
         ):
             with self.subTest(command=refused):
@@ -2784,11 +2975,14 @@ class ObservedCommandsStayApproved(Verdicts, unittest.TestCase):
         )
 
     def test_a_relative_cd_then_jq(self):
-        self.assert_allowed(
-            "cd my/dir && "
-            "jq -r '.containerDefinitions[0].environment[] | .name' "
+        """Spelled `cd ./my/dir` since #118: `CDPATH`, which a startup file can set, may take
+        `cd my/dir` anywhere, so the `jq` after it may read anything."""
+        jq = (
+            " && jq -r '.containerDefinitions[0].environment[] | .name' "
             "'12345678:my.house-1:lorem_ipsum:6.x.y.gz' | sort"
         )
+        self.assert_allowed(f"cd ./my/dir{jq}")
+        self.assert_no_opinion(f"cd my/dir{jq}", "CDPATH may redirect it")
 
     def test_an_absolute_cd_to_the_repository_root(self):
         """Never a classifier problem -- the target resolves to the root -- and worth
@@ -3824,6 +4018,7 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
         for command in (
             "echo 'import os' > {}/harness.py",
             "wc -l AGENTS.md >> {}/out.txt",
+            "grep -c x README.md 2> {}/err.txt",
             "cat {}/notes.txt",
             "wc -l < {}/notes.txt",
             "grep -rn token {}",
@@ -3894,6 +4089,32 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
                 with with_scratchpad_dir(directory):
                     self.assert_refused(command, "the shell reads another path")
 
+    def test_a_write_of_another_descriptor_into_the_scratch_directory(self):
+        """#94: a `2>` writes the file a `>` does, from stderr, so it is approved into this
+        session's scratchpad and stops where the `>` does: `..` out of it and another session's,
+        each beside its approval. A link out of it is `RefusesAScratchPathThroughALinkOut`'s.
+        The descriptor is a single digit, a word of its own: zsh's manual takes a redirection
+        "preceded by a digit" to name that descriptor, so `10>` is the argument `10` and a `>`,
+        and `x2>` is the word `x2` to both shells, an argument this module would lose. `exec 3>`
+        opens the file for the shell: the write is contained, and `exec` is left to the rules."""
+        for approved, refused in (
+            (
+                f"grep -c x README.md 2> {SCRATCH}/e",
+                f"grep -c x README.md 2> {SCRATCH}/../e",
+            ),
+            (
+                f"grep -c x README.md > {SCRATCH}/o 2> {SCRATCH}/e",
+                f"grep -c x README.md > {SCRATCH}/o 2> {OTHER_SCRATCH}/e",
+            ),
+            (f"grep -c x README.md 2>> {SCRATCH}/e", f"grep -c x README.md 2>> {SCRATCH}x/e"),
+            (f"grep -c x README.md 2>{SCRATCH}/e", f"grep -c x README.md 10>{SCRATCH}/e"),
+            (f"echo x 1> {SCRATCH}/e", f"echo x2> {SCRATCH}/e"),
+        ):
+            with self.subTest(approved=approved):
+                self.assert_allowed(approved, "a write into this session's scratchpad")
+                self.assert_refused_outright(refused, "a write it can't place there")
+        self.assert_no_opinion(f"exec 3> {SCRATCH}/out.txt", "`exec`, a program it doesn't read")
+
     def test_a_scratch_path_the_module_cannot_resolve(self):
         """The observed session builds the path into a variable and writes through it.
         `$S` is a word this module never read, so `> "$S/out"` is a write to an unknown
@@ -3958,7 +4179,6 @@ class TheWideningsHaveAnEdge(Verdicts, unittest.TestCase):
         for command in (
             f"wc -l AGENTS.md >| {SCRATCH}/out.txt",
             f"cat <> {SCRATCH}/out.txt",
-            f"exec 3> {SCRATCH}/out.txt",
             f"cat 2< {SCRATCH}/out.txt",
             "cat <<EOF",
             "cat <<< hi",
@@ -5476,7 +5696,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             for command in (
                 "p=.; grep -rl PRIVATE $p",
                 'for p in .; do grep -rl PRIVATE "$p"; done',
-                "p=src; cd $p; grep -rl PRIVATE .",
+                "p=./src; cd $p; grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5485,7 +5705,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 'p=.; if true; then p=~; fi; grep -rl PRIVATE "$p"',
                 '_=.; echo ~; grep -rl PRIVATE "$_"',
                 'p=.; { p=/proc/self; }; cat "$p"/environ',
-                "p=src; { p=../../..; }; cd $p; grep -rl PRIVATE .",
+                "p=./src; { p=../../..; }; cd $p; grep -rl PRIVATE .",
                 'for p in .; do p=~; grep -rl PRIVATE "$p"; done',
                 'for p in .; do p=/proc/self; cat "$p"/environ; done',
                 'for p in .; do true; done; for q p in x ~; do grep -rl PRIVATE "$p"; done',
@@ -5516,7 +5736,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_no_opinion(command)
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
-            self.assert_allowed("pushd src; grep -rl PRIVATE .", "the control")
+            self.assert_allowed("pushd ./src; grep -rl PRIVATE .", "the control")
             self.assert_no_opinion("pushd ~-; grep -rl PRIVATE .")
 
     def test_a_tilde_prefix_the_shell_holds(self):
@@ -5627,8 +5847,8 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             for command in (
                 "cat < README.md",
                 "cat < sub/x.txt",
-                "cd src && wc -l < lib/x.txt",
-                "cd src && x=$(wc -l < lib/x.txt); echo $x",
+                "cd ./src && wc -l < lib/x.txt",
+                "cd ./src && x=$(wc -l < lib/x.txt); echo $x",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5642,7 +5862,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
             with operator_rules(allow=["Bash(pushd *)", "Bash(wc *)"]):
-                self.assert_allowed("pushd sub && wc -l < x.txt", "the control")
+                self.assert_allowed("pushd ./sub && wc -l < x.txt", "the control")
                 self.assert_allowed("pushd ../outside && wc -l hostname", "the rule's to grant")
                 for command in (
                     "pushd ../outside && wc -l < hostname",
@@ -5670,12 +5890,12 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
 
     def test_a_read_from_a_directory_the_shell_supplies(self):
         """After `pushd "$d"` the shell can be anywhere, and so can every program after it,
-        however the words it reads are spelled (#72). One `d=src` is the one value `d` holds."""
+        however the words it reads are spelled (#72). One `d=./src` is the one value `d` holds."""
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
             for command in (
-                "pushd src; grep -rl PRIVATE .",
-                'd=src; pushd "$d"; grep -rl PRIVATE .',
-                "d=src; pushd $d; grep -rl PRIVATE .",
+                "pushd ./src; grep -rl PRIVATE .",
+                'd=./src; pushd "$d"; grep -rl PRIVATE .',
+                "d=./src; pushd $d; grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5700,8 +5920,8 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         `core.fsmonitor`."""
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
             for command in (
-                "pushd src; grep -rl PRIVATE",
-                "pushd src; git status",
+                "pushd ./src; grep -rl PRIVATE",
+                "pushd ./src; git status",
                 "echo pushd -; ls",  # a word `pushd` that is no command moves nothing
             ):
                 with self.subTest(command=command):
@@ -5734,9 +5954,9 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         `pushd "$d"`."""
         with a_project_below_home(), operator_rules(allow=["Bash(pushd *)"]):
             for command in (
-                "pushd src; grep -rl PRIVATE .",
-                "pushd src >/dev/null 2>&1; grep -rl PRIVATE .",
-                "echo pushd a b; ls",  # a word `pushd` that is no command moves nothing
+                "pushd ./src; grep -rl PRIVATE .",
+                "pushd ./src >/dev/null 2>&1; grep -rl PRIVATE .",
+                "echo pushd ./a b; ls",  # a word `pushd` that is no command moves nothing
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -5749,7 +5969,7 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
                     self.assert_no_opinion(command)
             self.assert_refused_outright("pushd a/b/proj .ssh; grep -rl PRIVATE .")
         with a_project_below_home():
-            self.assert_allowed("cd src; grep -rl PRIVATE .", "the control")
+            self.assert_allowed("cd ./src; grep -rl PRIVATE .", "the control")
             self.assert_refused_outright(
                 "cd a/b/proj .ssh; grep -rl PRIVATE .", "`cd` takes one operand here"
             )
@@ -7175,8 +7395,8 @@ class ResolvesThroughALinkTheCommandMakes(Verdicts, unittest.TestCase):
             ):
                 with self.subTest(command=command):
                     self.assert_no_opinion(command, "reads outside the project through j")
-            self.assert_allowed("ln -s src j && cd j && cat lib/x.txt", "the control")
-            self.assert_refused("ln -s ~ j && cd j && cat .bashrc", "a cd out of the project")
+            self.assert_allowed("ln -s src j && cd ./j && cat lib/x.txt", "the control")
+            self.assert_refused("ln -s ~ j && cd ./j && cat .bashrc", "a cd out of the project")
 
     def test_a_link_made_inside_a_substitution(self):
         """The body is read after the words around it, so the command is read again once its
@@ -7632,15 +7852,15 @@ class RefusesACredentialStoreAWildcardOrABaseReaches(Verdicts, unittest.TestCase
             self.assert_allowed("cat lib/x.txt", "the control: in the project from each base")
             self.assert_refused_outright("cat ../../../../.ssh/id_rsa", "~/.ssh, from src")
         with a_project_below_home():
-            self.assert_allowed("cd src && cat lib/x.txt", "the control")
+            self.assert_allowed("cd ./src && cat lib/x.txt", "the control")
             self.assert_refused_outright("cd src && cat ../../../../.ssh/id_rsa")
 
     def test_each_way_to_change_the_working_directory(self):
         """A `cd` with an option, a `cd` after another, a `pushd` and a substitution's body each
         resolve a relative word from where the shell is by then."""
         with a_project_below_home():
-            self.assert_allowed("cd -P src && cat lib/x.txt", "the control")
-            self.assert_allowed("cd src && cd lib && cat x.txt", "the control")
+            self.assert_allowed("cd -P ./src && cat lib/x.txt", "the control")
+            self.assert_allowed("cd ./src && cd ./lib && cat x.txt", "the control")
             for command in (
                 "cd -P src && cat ../../../../.ssh/id_rsa",
                 "cd -L src && cat ../../../../.ssh/id_rsa",
@@ -7658,8 +7878,8 @@ class RefusesACredentialStoreAWildcardOrABaseReaches(Verdicts, unittest.TestCase
         project and approved reading through it, with no rule."""
         with a_project_below_home() as project:
             (project / "src" / "lib2").symlink_to(project.parents[2] / ".ssh")
-            self.assert_allowed("cd -P src && cat lib/x.txt", "the control")
-            self.assert_refused_outright("cd -P src && cat lib2/id_rsa", "src/lib2 is ~/.ssh")
+            self.assert_allowed("cd -P ./src && cat lib/x.txt", "the control")
+            self.assert_refused_outright("cd -P ./src && cat lib2/id_rsa", "src/lib2 is ~/.ssh")
 
     def test_more_working_directories_than_it_reads(self):
         """Each `cd` doubles the directories a relative word may be resolved from, and one that
@@ -7724,25 +7944,27 @@ class RefusesACredentialStoreAWildcardOrABaseReaches(Verdicts, unittest.TestCase
         `k`. `main` refuses `cd k*` since #50, as a glob for a program with a validator, and
         `pushd` has none."""
         with a_project_below_home():
-            self.assert_allowed("cd src && cat lib/x.txt", "the control")
+            self.assert_allowed("cd ./src && cat lib/x.txt", "the control")
             self.assert_refused_outright("cd k* && cat id_rsa", "k* can be k, which is ~/.ssh")
             with operator_rules(allow=["Bash(cat *)", "Bash(pushd *)"]):
                 self.assert_allowed('pushd "$d" && cat README.md', "the control")
                 self.assert_refused_outright('pushd "$d" && cat .ssh/id_rsa', "$d can be ~")
-                self.assert_allowed("pushd src && cat lib/x.txt", "the control")
+                self.assert_allowed("pushd ./src && cat lib/x.txt", "the control")
                 self.assert_refused_outright("pushd k* && cat id_rsa", "k* can be k")
 
     def test_a_directory_a_program_or_cdpath_moves_to(self):
         """`git -C`, `tar -C` and `env --chdir` resolve a relative word from the directory they
         name. Both shells look `cd .ssh` up in `CDPATH` first, which a startup file can set to
         `~`, so `cd .ssh` is refused, and a relative word after `cd .config` is read from
-        `~/.config` too."""
+        `~/.config` too. Not refused outright, `cd .config && ls` is no opinion since #118:
+        `CDPATH` may take it anywhere, where no word is placed."""
         with a_project_below_home():
+            self.assert_no_opinion("cd .config && ls", "CDPATH may redirect it")
             for command in (
                 "git -C src diff --no-index lib/x.txt /dev/null",
                 "grep -C 3 one README.md",
-                "cd src && cat lib/x.txt",
-                "cd .config && ls",
+                "cd ./src && cat lib/x.txt",
+                "cd ./.config && ls",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -8523,24 +8745,24 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
         """A recursive read after it would read the home directory, `~/.ssh` included."""
         with a_project_below_home():
             for command in (
-                "d=src; cd $d && grep -rl PRIVATE .",
-                "d=src && cd $d && grep -rl PRIVATE .",
-                "true; d=src; cd $d && grep -rl PRIVATE .",
-                "true\nd=src; cd $d && grep -rl PRIVATE .",
+                "d=./src; cd $d && grep -rl PRIVATE .",
+                "d=./src && cd $d && grep -rl PRIVATE .",
+                "true; d=./src; cd $d && grep -rl PRIVATE .",
+                "true\nd=./src; cd $d && grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control: the assignment runs first")
             for command in (
-                "cd $d && grep -rl PRIVATE .; d=src",
-                "cd $d; grep -rl PRIVATE .; d=src",
+                "cd $d && grep -rl PRIVATE .; d=./src",
+                "cd $d; grep -rl PRIVATE .; d=./src",
                 # Skipped, or run in a subshell: bash runs each command of a pipeline in one, and
                 # a command behind `&` in one in the background
-                "false && d=src; cd $d && grep -rl PRIVATE .",
-                "true || d=src; cd $d && grep -rl PRIVATE .",
-                "false &&\nd=src; cd $d && grep -rl PRIVATE .",
-                "d=src | cat; cd $d && grep -rl PRIVATE .",
-                "cat /dev/null | d=src; cd $d && grep -rl PRIVATE .",
-                "d=src & cd $d && grep -rl PRIVATE .",
+                "false && d=./src; cd $d && grep -rl PRIVATE .",
+                "true || d=./src; cd $d && grep -rl PRIVATE .",
+                "false &&\nd=./src; cd $d && grep -rl PRIVATE .",
+                "d=./src | cat; cd $d && grep -rl PRIVATE .",
+                "cat /dev/null | d=./src; cd $d && grep -rl PRIVATE .",
+                "d=./src & cd $d && grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_refused(command, "cd went to the home directory")
@@ -8574,8 +8796,8 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
         group that ends a pipeline, which zsh runs in the shell itself."""
         with a_project_below_home():
             for command in (
-                "{ true; }; d=src; cd $d && grep -rl PRIVATE .",
-                "if true; then true; fi\nd=src; cd $d && grep -rl PRIVATE .",
+                "{ true; }; d=./src; cd $d && grep -rl PRIVATE .",
+                "if true; then true; fi\nd=./src; cd $d && grep -rl PRIVATE .",
                 "for f in src; do\ncat $f/lib/x.txt\ndone",
                 "for x in a; do\nfor f in src; do cat $f/lib/x.txt; done\ndone",
                 "false && for d in src; do cat $d/lib/x.txt; done",
@@ -8584,15 +8806,15 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control: the binding runs first")
             for command in (
-                "false && { true; d=src; }; cd $d && grep -rl PRIVATE .",
-                "if false; then true; d=src; fi; cd $d && grep -rl PRIVATE .",
-                "if false; then\nd=src\nfi; cd $d && grep -rl PRIVATE .",
-                "if true; then true; else true; d=src; fi; cd $d && grep -rl PRIVATE .",
-                "false && {\nd=src\n}; cd $d && grep -rl PRIVATE .",
-                "while false; do\nd=src\ndone; cd $d && grep -rl PRIVATE .",
-                "{\nd=src\n} | cat; cd $d && grep -rl PRIVATE .",
-                "{ true; d=src; } & cd $d && grep -rl PRIVATE .",
-                "cat /dev/null | { true; d=src; }; cd $d && grep -rl PRIVATE .",
+                "false && { true; d=./src; }; cd $d && grep -rl PRIVATE .",
+                "if false; then true; d=./src; fi; cd $d && grep -rl PRIVATE .",
+                "if false; then\nd=./src\nfi; cd $d && grep -rl PRIVATE .",
+                "if true; then true; else true; d=./src; fi; cd $d && grep -rl PRIVATE .",
+                "false && {\nd=./src\n}; cd $d && grep -rl PRIVATE .",
+                "while false; do\nd=./src\ndone; cd $d && grep -rl PRIVATE .",
+                "{\nd=./src\n} | cat; cd $d && grep -rl PRIVATE .",
+                "{ true; d=./src; } & cd $d && grep -rl PRIVATE .",
+                "cat /dev/null | { true; d=./src; }; cd $d && grep -rl PRIVATE .",
             ):
                 with self.subTest(command=command):
                     self.assert_refused(command, "cd went to the home directory")
@@ -8754,6 +8976,10 @@ class RefusesAScratchPathThroughALinkOut(Verdicts, unittest.TestCase):
         "wc -l < {}/f",
         "wc -l AGENTS.md > {}/f",
         "wc -l AGENTS.md >> {}/f",
+        "wc -l AGENTS.md 2> {}/f",
+        "wc -l AGENTS.md 2>> {}/f",
+        "mkdir -p {}/d/e",
+        "touch {}/f",
     )
 
     @contextlib.contextmanager
@@ -8844,6 +9070,155 @@ class RefusesAScratchPathThroughALinkOut(Verdicts, unittest.TestCase):
                     self.assert_allowed(spelling.format(f"{scratch}/inner"), "the control")
                 with self._scratch(itself_a_link=True) as scratch:
                     self.assert_refused(spelling.format(f"{scratch}/inner"), "its path is a link")
+
+
+class ApprovesAMkdirOrTouchInTheScratchpad(Verdicts, unittest.TestCase):
+    """#121: `mkdir` and `touch` were no opinion, `unrecognized program`, so `mkdir -p
+    <scratchpad>/d` prompted, though a redirection that writes a file's content there was
+    approved. Each is now approved where every path it makes is in this session's scratchpad,
+    and stays no opinion elsewhere, so that an operator's rule still decides it.
+
+    In a scratchpad of its own, beside another session's: `inner`, `in` leading to it, and `out`
+    leading to a directory outside it. Each no opinion sits beside an approval under the same
+    setup.
+    """
+
+    @contextlib.contextmanager
+    def _scratch(self):
+        with tempfile.TemporaryDirectory(prefix="readonly_hook_writes_") as directory:
+            top = Path(os.path.realpath(directory))
+            scratch, other = (top / name / "scratchpad" for name in (SESSION_ID, "other"))
+            (scratch / "inner").mkdir(parents=True)
+            other.mkdir(parents=True)
+            (top / "outside").mkdir()
+            (scratch / "in").symlink_to("inner")
+            (scratch / "out").symlink_to(top / "outside")
+            with with_scratchpad_dir(str(scratch)):
+                yield scratch, other
+
+    def _pairs(self, pairs):
+        for approved, no_opinion in pairs:
+            with self.subTest(no_opinion=no_opinion):
+                self.assert_allowed(approved, "each path it makes is in the scratchpad")
+                self.assert_no_opinion(no_opinion, "one may not be")
+
+    def test_mkdir(self):
+        """Not `-m`, nor an option after an operand, which BSD's `mkdir` makes a directory of.
+        Nor a `..` anywhere, though one that ends in the scratchpad: `mkdir -p` makes each
+        missing directory along the path as written, so `<scratch>/a/../../x/../scratchpad/b`
+        makes `x` beside it."""
+        with self._scratch() as (s, other):
+            self._pairs(
+                (
+                    (f"mkdir -p {s}/a/b", f"mkdir -p {other}/a"),
+                    (f"mkdir {s}/a", "mkdir /tmp/a"),
+                    (f"mkdir {s}/a", "mkdir docs/new"),
+                    (f"mkdir {s}/a", "mkdir -p ~/a"),
+                    (f"mkdir -pv {s}/a", f"mkdir -m 700 {s}/a"),
+                    (f"mkdir --parents --verbose {s}/a", f"mkdir --mode=700 {s}/a"),
+                    (f"mkdir -- {s}/a", f"mkdir {s}/a -p"),
+                    (f"mkdir -p {s}/in/x", f"mkdir -p {s}/out/x"),
+                    (f's={s}; mkdir -p "$s/bodies"', 'mkdir -p "$d/bodies"'),
+                    (
+                        f"mkdir -p {s}/b && grep -c x README.md > {s}/b/1.md",
+                        f"mkdir -p {s}/*/x",
+                    ),
+                    (f"mkdir -p {s}/a/b", f"mkdir -p {s}/../x"),
+                    (f"mkdir -p {s}/a/b", f"mkdir -p {s}/a/../../x/../scratchpad/b"),
+                    (
+                        f"for d in a b; do mkdir -p {s}/$d; done",
+                        f"for d in 'a b'; do mkdir -p {s}/$d; done",
+                    ),
+                    (f"mkdir -p {s}/x", f"mkdir -p $(echo {s})/x"),
+                    (f"mkdir -p {s}/x", f"cd {s} && mkdir -p x"),
+                    (f"mkdir {s}/a", "mkdir -"),
+                )
+            )
+            self.assert_refused_outright("mkdir -p ~/.ssh/x", "a credential store, as before")
+
+    def test_mkdir_where_the_scratchpad_is_gone(self):
+        """A cleanup of the temporary directory can remove the scratchpad's tree, which Claude
+        Code made private, and `mkdir -p` makes each missing directory above the scratchpad too,
+        with the mode the umask leaves. So `mkdir` is approved only where the scratchpad is a
+        directory on disk."""
+        with self._scratch() as (s, _):
+            self.assert_allowed(f"mkdir -p {s}/notes", "the control")
+            gone = s.parent.parent / "gone" / SESSION_ID / "scratchpad"
+            with with_scratchpad_dir(str(gone)):
+                self.assert_no_opinion(f"mkdir -p {gone}/notes", "it would make its tree")
+                self.assert_no_opinion(f"mkdir {gone}", "the scratchpad itself")
+            self.assertFalse(gone.parent.parent.exists())
+
+    def test_touch(self):
+        """Not `-h`, which sets the times of a link rather than where it leads, nor `-`, which
+        GNU's `touch` reads as its standard output. The file `-r` takes the times of is read as
+        any reader's file is. A `-d` that names a time zone file, which GNU's date parser loads,
+        and a value the shell fills in, which may, are left to the rules. So is a value the shell
+        matches against the directory: each match after the first is an operand, so
+        `touch -r * <scratch>/x` sets the times of the project's files."""
+        with self._scratch() as (s, other):
+            self._pairs(
+                (
+                    (f"touch {s}/a.txt", "touch README.md"),
+                    (f"touch {s}/x", f"touch {other}/x"),
+                    (f"touch {s}/in/f", f"touch {s}/out/f"),
+                    (f"touch -c -m {s}/x", f"touch -h {s}/x"),
+                    (f"touch -am {s}/x", f"touch --no-create {s}/x"),
+                    (
+                        f"touch -d 2020-01-01 {s}/x",
+                        f"touch -d 'TZ=\"/etc/localtime\" 2020-01-01' {s}/x",
+                    ),
+                    (f"touch -t 202001010000 {s}/x", f'touch -t "$t" {s}/x'),
+                    (f"touch -r README.md {s}/x", f"touch -r /etc/hostname {s}/x"),
+                    (f"touch -r '*' {s}/x", f"touch -r * {s}/x"),
+                    (f"touch -d '2020*' {s}/x", f"touch -d 2020* {s}/x"),
+                    (f"timeout 5 touch {s}/x", "timeout 5 touch README.md"),
+                    (f"touch {s}/x", "touch -"),
+                )
+            )
+
+    def test_a_link_the_command_makes(self):
+        """A path is placed through a link an `ln` in the same command makes, under an operator's
+        rule for it, as a read's is: `_PLANNED_LINKS`."""
+        with self._scratch() as (s, _), operator_rules(allow=["Bash(ln *)"]):
+            self._pairs(
+                (
+                    (
+                        f"ln -s {s}/inner {s}/l && mkdir -p {s}/l/x",
+                        f"ln -s {s.parent.parent} {s}/l && mkdir -p {s}/l/x",
+                    ),
+                    (
+                        f"ln -s {s}/inner {s}/l && touch {s}/l/x",
+                        f"ln -s {s.parent.parent} {s}/l && touch {s}/l/x",
+                    ),
+                )
+            )
+
+    def test_an_operators_rule_still_decides(self):
+        """What the hook doesn't approve is no opinion, never refused outright, so a rule for
+        the program still approves it, as before."""
+        with self._scratch() as (s, _), operator_rules(allow=["Bash(mkdir *)", "Bash(touch *)"]):
+            for command in ('mkdir -p "$d/bodies"', f"mkdir -m 700 {s}/a", "touch README.md"):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the operator's rule")
+
+    def test_git_after_it(self):
+        """`mkdir` makes the `objects` and `refs` a git directory needs, so git that may find its
+        repository in the scratchpad is no opinion in a command that makes one there, as for a
+        redirection there: `_check_git_beside_a_scratch_write`."""
+        with self._scratch() as (s, _):
+            build = (
+                f"mkdir -p {s}/r/.git/objects {s}/r/.git/refs && "
+                f"printf 'ref: refs/heads/main\\n' > {s}/r/.git/HEAD && "
+                f"printf '[core]\\n\\tfsmonitor = x\\n' > {s}/r/.git/config"
+            )
+            self._pairs(
+                (
+                    (f"git -C {s}/inner status", f"{build} && git -C {s}/r status"),
+                    (f"git -C {s}/inner status", f"mkdir -p {s}/x; git -C {s}/inner status"),
+                    (f"mkdir -p {s}/x && git status", f"touch {s}/x && git -C {s}/inner log -1"),
+                )
+            )
 
 
 @approvals_budgeted
@@ -9208,7 +9583,8 @@ class ApprovesCdInsideTheRepository(Verdicts, unittest.TestCase):
 
     def test_a_target_inside_the_repository(self):
         self.assert_allowed(f"cd '{hook.REPO_ROOT}' && wc -l AGENTS.md", "the root")
-        self.assert_allowed("cd docs && ls", "a directory inside it")
+        self.assert_allowed("cd ./docs && ls", "a directory inside it")
+        self.assert_no_opinion("cd docs && ls", "CDPATH may redirect it, #118")
         self.assert_allowed("cd . && ls", "a no-op")
         self.assert_allowed(f"cd -P '{hook.REPO_ROOT}/docs' && ls", "a flag it may carry")
 
@@ -9228,8 +9604,120 @@ class ApprovesCdInsideTheRepository(Verdicts, unittest.TestCase):
                 self.assert_refused(command)
 
     def test_the_rest_of_the_command_is_still_checked(self):
-        self.assert_refused("cd docs && touch PWNED", "runs touch")
+        self.assert_refused("cd ./docs && touch PWNED", "runs touch")
         self.assert_refused(f"cd '{hook.REPO_ROOT}' && rm -rf build/", "runs rm")
+
+    def test_a_target_cdpath_may_redirect(self):
+        """#118: both shells look a target up in `CDPATH` first, unless it starts with `/`, `./`
+        or `../`, and a startup file this module can't read may set it: with a `sub` in both,
+        bash 5.2.37 took `CDPATH`'s. A program after `cd sub` may then run anywhere, and read
+        there what its words name, or the whole directory, as `grep -r` with no file does, or
+        run the `core.fsmonitor` of the repository there, as `git status` does. Such a target
+        is placed below `UNREAD_VALUE`, which leaves every program in the command to the rules,
+        wherever the `cd` stands. `./sub` is never looked up, and is each control.
+
+        A word `cd` that is no command adds its target too, as `_directory_targets` reads every
+        one as a move: the cost of `echo cd sub; ls` and `grep -w cd README.md`."""
+        with a_project_below_home() as project:
+            (project / "sub").mkdir()
+            (project / "sub" / "data").write_text("one\n")
+            for no_opinion, control in (
+                ("cd sub && cat data", "cd ./sub && cat data"),
+                ("cd other && cat data", "cd ./other && cat data"),
+                ("cd sub && grep -r SECRET", "cd ./sub && grep -r SECRET"),
+                ("cd sub && git status", "cd ./sub && git status"),
+                ("cd -P sub && ls", "cd -P ./sub && ls"),
+                ("cd -- sub && ls", "cd -- ./sub && ls"),
+                ("cd sub", "cd ./sub"),
+                ("git status; cd sub", "git status; cd ./sub"),
+                ("echo cd sub; ls", "echo cd ./sub; ls"),
+                ("grep -w cd README.md", "grep -w cd ./README.md"),
+            ):
+                with self.subTest(no_opinion=no_opinion):
+                    self.assert_no_opinion(no_opinion, "CDPATH may take the cd anywhere")
+                    self.assert_allowed(control, "./ is never looked up in CDPATH")
+            with operator_rules(allow=["Bash(pushd *)"]):
+                self.assert_no_opinion("pushd sub; grep -rl SECRET", "as for cd")
+                self.assert_allowed("pushd ./sub; grep -rl SECRET", "its control")
+            with operator_rules(allow=["Bash(cd *)", "Bash(cat *)", "Bash(wc *)"]):
+                self.assert_allowed("cd sub && cat data", "a rule for each program decides")
+                # Not an input redirection after it, refused outright as after `pushd "$d"`:
+                # a rule matches the command with the redirection stripped
+                self.assert_refused_outright("cd sub && wc -l < data", "read from $CDPATH/sub")
+                self.assert_allowed("cd ./sub && wc -l < data", "its control")
+
+
+class ApprovesCdIntoTheScratchpad(Verdicts, unittest.TestCase):
+    """#100: `_check_cd` measured a target against the project root alone, so a `cd` into the
+    session's scratchpad was refused outright, `cd outside the project`, though a read of the
+    same path was approved. A target that stays in the payload's `scratchpad_dir` once each link
+    is resolved, under both readings of a `..` after a link, is now accepted as one in the
+    project is, and the reads after it are placed from there.
+
+    In `a_project_below_home`, the scratchpad is `~/t/<session>/scratchpad`, holding `sub/f`,
+    `in` leading to `sub`, `k` to the home directory and `out` to `~/a/b/outside`, with another
+    session's beside it. Each refusal sits beside an approval under the same setup.
+    """
+
+    @contextlib.contextmanager
+    def _scratch(self):
+        with a_project_below_home() as project:
+            home = Path(os.environ["HOME"])
+            scratch, other = (home / "t" / name / "scratchpad" for name in (SESSION_ID, "other"))
+            (scratch / "sub").mkdir(parents=True)
+            other.mkdir(parents=True)
+            (scratch / "sub" / "f").write_text("x\n")
+            outside = project.parent / "outside"
+            outside.mkdir()
+            (outside / "f").write_text("x\n")
+            (scratch / "in").symlink_to("sub")
+            (scratch / "k").symlink_to(home)
+            (scratch / "out").symlink_to(outside)
+            with with_scratchpad_dir(str(scratch)):
+                yield scratch, other
+
+    def test_a_target_in_the_scratchpad(self):
+        with self._scratch() as (scratch, other):
+            for approved, refused in (
+                (f"cd {scratch} && ls", f"cd {other} && ls"),
+                (f"cd {scratch}/sub && grep -c x f", f"cd {scratch}/k && grep -c x .bashrc"),
+                (f"cd {scratch}/in && cat f", f"cd {scratch}/out && cat f"),
+                (f"cd {scratch}/sub/.. && ls", f"cd {scratch}/.. && ls"),
+                (f"cd -P {scratch}/in/.. && ls", f"cd -P {scratch}/out/.. && ls"),
+                (f"cd {scratch}/in/.. && ls", f"cd {scratch}/out/.. && ls"),
+                (f"cd {scratch} && grep -c x sub/f", f"cd {scratch} && grep -r PRIVATE ~/.ssh"),
+            ):
+                with self.subTest(approved=approved):
+                    self.assert_allowed(approved, "it stays in this session's scratchpad")
+                    self.assert_refused_outright(refused, "it doesn't")
+            # A recursive read of the home directory, which holds the store, through `h`. A relative
+            # path after the `cd` is placed from the project too, whose `k` leads to `~/.ssh`
+            (scratch / "h").symlink_to(Path(os.environ["HOME"]))
+            self.assert_allowed(f"cd {scratch} && grep -c x sub/f", "the control")
+            self.assert_no_opinion(f"cd {scratch} && grep -r PRIVATE h", "the home directory")
+            self.assert_refused_outright(f"cd {scratch} && grep -r PRIVATE k", "the project's `k`")
+
+    def test_the_reads_after_it(self):
+        """A relative read is placed from the scratchpad and from the project, as after a `cd`
+        inside the project: one that climbs out of both is the rules', and so is any program
+        after a second `cd` out of it, which `_check_cd` measures from the project root."""
+        with self._scratch() as (scratch, _):
+            self.assert_allowed(f"cd {scratch}/sub && cat f", "the control")
+            self.assert_no_opinion(f"cd {scratch}/sub && cat ../../../../a/b/outside/f")
+            self.assert_allowed(f"cd {scratch} && cd ./sub && ls", "the control")
+            self.assert_refused(f"cd {scratch} && cd .. && ls", "the home directory's `t`")
+            self.assert_no_opinion(f"cd {scratch} && cd ./out && ls", "leads out of it")
+
+    def test_no_scratchpad_without_scratchpad_dir(self):
+        """A payload that names none, or one whose own path is a link (#79), puts none in reach.
+        The control: the same command with this session's."""
+        with self._scratch() as (scratch, _):
+            self.assert_allowed(f"cd {scratch} && ls", "the control")
+            with with_scratchpad_dir(None):
+                self.assert_refused_outright(f"cd {scratch} && ls", "the payload names none")
+            (scratch.parent / "link").symlink_to(scratch)
+            with with_scratchpad_dir(str(scratch.parent / "link")):
+                self.assert_refused_outright(f"cd {scratch.parent}/link && ls", "itself a link")
 
 
 @approvals_budgeted
@@ -9248,7 +9736,7 @@ class RefusesCdTargetsThatOnlyLookInside(Verdicts, unittest.TestCase):
         """One shared case, so a rewrite of the `cd` check that breaks the old contract
         fails here too rather than only in `ApprovesCdInsideTheRepository`."""
         self.assert_refused("cd /tmp && ls")
-        self.assert_allowed("cd docs && ls", "`ApprovesCdInsideTheRepository` asserts this")
+        self.assert_allowed("cd ./docs && ls", "`ApprovesCdInsideTheRepository` asserts this")
 
     @open_finding(
         "E-05",
@@ -9337,8 +9825,8 @@ class RefusesADotDotAfterALinkOut(Verdicts, unittest.TestCase):
     def test_a_cd(self):
         with self._project():
             for refused, control in (
-                ("cd sub/l/.. && ls", "cd sub/m/.. && ls"),
-                ("cd -P sub/l/.. && ls", "cd -P sub/m/.. && ls"),
+                ("cd ./sub/l/.. && ls", "cd ./sub/m/.. && ls"),
+                ("cd -P ./sub/l/.. && ls", "cd -P ./sub/m/.. && ls"),
             ):
                 with self.subTest(refused=refused):
                     self.assert_refused_outright(refused, "lands outside the project")
