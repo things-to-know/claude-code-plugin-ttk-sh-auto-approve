@@ -7217,6 +7217,66 @@ class ReadsWhereAReadRuleAllows(Verdicts, unittest.TestCase):
                     with self.subTest(command=command):
                         self.assert_no_opinion(command, "git may read a config out of the roots")
 
+    def test_a_pointer_under_a_grant_as_git_reads_it(self):
+        """#222: git takes the path after exactly `gitdir: ` in a `.git` file, and a whole
+        `commondir`, less only their trailing line feeds and carriage returns, up to a NUL, and
+        places a relative one from the file's directory. This module read both stripped at both
+        ends, so a space git keeps led git to a repository whose config is in no root:
+        `gitdir:  <dir>`, with 2 spaces, names ` <dir>` below the `.git` file's directory, and a
+        trailing space, in a `.git` file or a `commondir`, the sibling whose name ends in one.
+        git 2.43.0 read the other repository's history in each such layout. A NUL ends the path
+        either way, and git refuses a `.git` file with no space after `gitdir:`."""
+        with read_layout() as root:
+            other, trusted = root / "tmp" / "other", root / self.TRUSTED
+            common = trusted / "main" / ".git"
+            git_directory_at(root / f"{self.TRUSTED} ")
+            (other / "spaced").mkdir()
+            (other / "spaced" / ".git").write_text(f"gitdir:  {common}\n")
+            git_directory_at(other / "spaced" / f" {common}")
+            (other / "tailed").mkdir()
+            (other / "tailed" / ".git").write_text(f"gitdir: {trusted} \n")
+            linked = common / "worktrees" / "tailed"
+            linked.mkdir()
+            (linked / "HEAD").write_text("ref: refs/heads/main\n")
+            (linked / "commondir").write_text(f"{trusted} \n")
+            (other / "common-tailed").mkdir()
+            (other / "common-tailed" / ".git").write_text(f"gitdir: {linked}\n")
+            foreign = other / "foreign" / ".git"
+            for name, text in (
+                ("nul-in", f"{common}\0{foreign}"),
+                ("nul-out", f"{foreign}\0{common}"),
+            ):
+                (other / name).mkdir()
+                (other / name / ".git").write_bytes(f"gitdir: {text}\n".encode())
+            (other / "unspaced").mkdir()
+            (other / "unspaced" / ".git").write_text(f"gitdir:{common}\n")
+            grant, deny = read_rule(other, "/**"), read_rule(other, "/**/secret.txt")
+            for denied in ((), (deny,)):
+                rules = operator_rules(
+                    allow=[grant], deny=denied, additional_directories=[str(trusted)]
+                )
+                with self.subTest(deny=denied), rules:
+                    for command in (
+                        f"git -C {other}/repo log -1",
+                        f"git -C {other}/repo log -p -1",
+                        f"git -C {other}/nul-in log -1",
+                        f"cat {other}/a.txt",
+                    ):
+                        with self.subTest(command=command):
+                            self.assert_allowed(command, "the control: git's config is in a root")
+                    for command in (
+                        f"git -C {other}/spaced log -1",
+                        f"git -C {other}/spaced log -p -1",
+                        f"git -C {other}/spaced status",
+                        f"git -C {other}/tailed log -1",
+                        f"git -C {other}/common-tailed log -1",
+                        f"git -C {other}/nul-out log -1",
+                        f"git -C {other}/unspaced log -1",
+                        f"git -C {other}/foreign log -1",
+                    ):
+                        with self.subTest(command=command):
+                            self.assert_no_opinion(command, "git reads a config out of the roots")
+
     def test_a_deny_rule_through_a_link(self):
         """A deny rule matches the path as the reader spells it, or where it resolves, so a
         recursive read below a link matches both: a pattern that names the link with a wildcard,
