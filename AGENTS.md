@@ -238,6 +238,21 @@ insists on its own filename, symlink to this file rather than copying it.
   permission prompt, but shows the user a hook error.
 - **`gh`**
   - The hook reads `gh api` GETs itself
+  - And `gh api graphql`, a POST of a document that only queries (`_check_gh_graphql`): a
+    document can hold a mutation
+    - Each definition has to be a query or a fragment, read by GraphQL's grammar: a `mutation`
+      in a string, a comment or a selection set is data
+    - The lexer is strict, so that it ends a string or a comment where a server's lexer does:
+      no control character, escape the grammar doesn't list, or block string holding `"` or `\`
+      - Nor a `\r` with no `\n` after it: Ruby 3.3's `/#.*$/` ran past one to the `\n`
+    - No field with a value the hook didn't read: the shell's value can close a string and add
+      a mutation, and in a `-F` field, `@path` reads the file
+      - A value the command sets is read in its place (`_unread_words`): inside the document, or
+        as a variable's value
+        - At a cost: a document a value holds whole, as in `-f query="$q"`, is refused: the
+          document is read as written, `$q`
+    - No `-F` document with a placeholder gh fills in from the repository
+      (`GH_FIELD_PLACEHOLDER`): git lets a branch's name hold `"` and `}`
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each
@@ -269,6 +284,14 @@ insists on its own filename, symlink to this file rather than copying it.
     overturns
     - Except a loop variable it reads as above, within those limits: each value is read as the
       filter
+    - On `gh api`, a value the command sets, an assignment's or a loop's, is read in its place,
+      as for any other validator (`_unread_words`)
+      - As bash puts it in: a word zsh rewrites otherwise is refused, as for a subscript or a
+        modifier after an unbraced `$a`, in `"$a[1]"` or `"$a:h"`, or an operator of
+        `EXTENDED_GLOB`, unquoted or in a value an unquoted expansion puts in
+        - Spliced whole too, as `$q` in `q=.x#^b; gh api repos/o/r --jq $q`: `GLOB_SUBST` makes
+          the value's word eligible for filename generation, and for the expansion of a `~` and
+          of a leading `=`
   - Operators can drop native `Bash(gh ... view|list *)` allow rules for the subcommands the hook
     reads
     - A native rule still approves `--jq '$ENV.GH_TOKEN'`, and only a native deny rule stops that

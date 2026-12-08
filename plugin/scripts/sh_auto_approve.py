@@ -50,12 +50,12 @@ where its hooks are, since either can name a program a read runs; see ``_check_g
 
 Tier 1 is a superset of the host's own built-in read-only set, because a pipeline is only
 useful if ``cut``, ``printf``, ``sort`` and ``tr`` are reachable inside it. It reads the
-``gh api`` GETs, and flag by flag the ``gh`` subcommands ``GH_READ_SPECS`` lists:
-``pr view|list|diff|checks``, ``run list|view``, ``issue view|list``, ``repo view`` and
-``search issues|prs``. It refuses a ``--jq`` that reads the environment on every ``gh``
-subcommand. It also reads a ``curl`` GET of one URL on a site the project's
-``WebFetch(domain:HOST)`` allow rules list (``_check_curl``): the one approval that makes a
-network call.
+``gh api`` GETs and GraphQL queries (``_check_gh_graphql``), and flag by flag the ``gh``
+subcommands ``GH_READ_SPECS`` lists: ``pr view|list|diff|checks``, ``run list|view``,
+``issue view|list``, ``repo view`` and ``search issues|prs``. It refuses a ``--jq`` that reads
+the environment on every ``gh`` subcommand. It also reads a ``curl`` GET of one URL on a site
+the project's ``WebFetch(domain:HOST)`` allow rules list (``_check_curl``): the one approval
+that makes a network call.
 
 Tier 2 grants nothing new: each of those commands is one Claude Code would run with no
 prompt if it stood on its own, and the host already requires every sub-command of a
@@ -126,7 +126,7 @@ import unicodedata
 from collections.abc import Callable, Container, Iterable, Iterator
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK, S_ISREG
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 # Maximum command length inspected before defaulting to user prompt (matches host caution)
 HOST_COMMAND_LENGTH_CAP = 10_000
@@ -4037,7 +4037,8 @@ def _check_gcloud(args: list[str]) -> None:
 
 
 # `gh api` flags that cannot send a body, change the method, or reach another host, split
-# by whether they take a value. `-X`/`--method` is read separately: only `GET` passes.
+# by whether they take a value. `-X`/`--method` is read after the flags: only `GET` passes for a
+# REST path, and only `POST` for `graphql`.
 GH_API_VALUE_FLAGS = {
     "-H",
     "--header",
@@ -4054,8 +4055,8 @@ GH_API_BARE_FLAGS = {"-i", "--include", "--paginate", "--slurp", "--silent"}
 GH_API_HEADERS = re.compile(r"^\s*(?:accept|x-github-api-version)\s*:", re.IGNORECASE)
 
 
-def _check_gh(args: list[str]) -> None:
-    """Validate ``gh api``: a GET to a GitHub endpoint, reading nothing it was not asked to.
+def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
+    """Validate ``gh api``: a GET, or a GraphQL query, reading nothing it was not asked to.
 
     The subcommands ``GH_READ_SPECS`` lists are read by ``_check_gh_read`` and every other one
     is left to the operator's rules, both in ``_check_command``. ``gh api`` is a generic HTTP
@@ -4063,21 +4064,31 @@ def _check_gh(args: list[str]) -> None:
 
     * the method is ``GET``, because ``-X``/``--method`` sets anything, and a request body
       (``-f``, ``-F``, ``--field``, ``--raw-field``, ``--input``) switches the default to POST
-    * the endpoint is a path, never ``graphql`` (whose queries can be mutations) nor a full
-      URL, and ``--hostname`` is refused, so the token goes to no host but the default
+    * the endpoint is a path, not a full URL, and ``--hostname`` is refused, so the token goes
+      to no host but the default
+    * or the endpoint is ``graphql``, which ``_check_gh_graphql`` reads: a POST of a document
+      that only queries, since one can hold a mutation
     * headers are limited to ``Accept`` and the API version, since a header can override a
       method; ``--verbose`` is refused, since it prints the request, credentials included
-    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``
+    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``;
+      and a filter that holds a value this module didn't read is refused, as
+      ``_check_gh_filter`` refuses it
     * an unknown flag, or a bundle such as ``-iX``, is refused rather than guessed at
+
+    ``unread`` says, word by word, whether gh gets text this module didn't read
+    (``_unread_words``). None reads each word as written, as for a list ``_check_variants``
+    gives, whose values the command sets.
     """
     # Merged from the parallel validator: `gh api --help` prints help and sends nothing. It is
     # the command that first prompted, and the flag loop below would refuse `--help` as unknown.
     if args[1:] in (["--help"], ["-h"]):
         return
 
+    if unread is None:
+        unread = [False] * len(args)
     endpoints: list[str] = []
-    fields: list[str] = []
-    explicit_get = False
+    fields: list[_GhField] = []
+    methods: list[str] = []
     index = 1
     while index < len(args):
         arg = args[index]
@@ -4086,7 +4097,8 @@ def _check_gh(args: list[str]) -> None:
             value = attached or (args[index + 1] if index + 1 < len(args) else "")
             if not attached:
                 index += 1
-            fields.append(value)
+            # The word the value is: this one for `--field=K=V`, the next for `-f K=V`
+            fields.append(_GhField(name, value, index < len(args) and unread[index]))
             # `-F key=@path` sends a local file, and `@-` stdin, as the parameter's value
             if name in ("-F", "--field") and value.partition("=")[2].startswith("@"):
                 raise NotReadOnly(f"gh api field read from a file: {value}")
@@ -4100,9 +4112,7 @@ def _check_gh(args: list[str]) -> None:
                 index += 1
             else:
                 value = attached if name == "--method" else arg[2:]
-            if value.upper() != "GET":
-                raise NotReadOnly(f"gh api method other than GET: {value}")
-            explicit_get = True
+            methods.append(value)
         elif arg in GH_API_VALUE_FLAGS or name in GH_API_VALUE_FLAGS:
             value = (
                 attached
@@ -4114,7 +4124,8 @@ def _check_gh(args: list[str]) -> None:
             if name in ("-H", "--header") and not GH_API_HEADERS.match(value):
                 raise NotReadOnly(f"gh api header outside Accept and the API version: {value}")
             if name in ("-q", "--jq"):
-                _check_jq([value])
+                # The word the value is: this one for `--jq=F`, the next for `--jq F`
+                _check_gh_filter(value, rewritten=index < len(args) and unread[index])
         elif arg in GH_API_BARE_FLAGS:
             pass
         elif arg.startswith("-"):
@@ -4123,9 +4134,17 @@ def _check_gh(args: list[str]) -> None:
             endpoints.append(arg)
         index += 1
 
+    # gh reads exactly this spelling as GraphQL, which it posts to the host's GraphQL endpoint.
+    # It posts `/graphql` as a REST path, with the variables beside the document: refused below.
+    if endpoints == ["graphql"]:
+        _check_gh_graphql(fields, methods)
+        return
+    for method in methods:
+        if method.upper() != "GET":
+            raise NotReadOnly(f"gh api method other than GET: {method}")
     # A field makes the request a POST unless the method was set: with `-X GET` the fields
     # are sent as query parameters instead, which is how the search endpoints are called.
-    if fields and not explicit_get:
+    if fields and not methods:
         raise NotReadOnly("gh api with fields and no explicit GET is a POST")
     if len(endpoints) != 1:
         raise NotReadOnly("gh api needs exactly one endpoint")
@@ -4135,6 +4154,213 @@ def _check_gh(args: list[str]) -> None:
     # nothing either way.
     if endpoint.strip("/").lower() == "graphql" or "://" in endpoint or endpoint.startswith("//"):
         raise NotReadOnly(f"gh api endpoint that is not a REST path: {endpoint}")
+
+
+class _GhField(NamedTuple):
+    """A ``gh api`` field, as ``_check_gh`` reads it.
+
+    Its flag, ``key=value`` as gh reads it, and whether the shell puts a value this module
+    didn't read in it (``_unread_words``).
+    """
+
+    flag: str
+    text: str
+    unread: bool
+
+
+# What gh fills into the value of a `-F` field from the repository it stands in, the current
+# branch's name among them, which git lets hold `"` and `}`: on gh 2.89.0, on a branch named
+# `p"}mutation{x`, `-F 'query={ a(b: "{branch}") { c } }'` posted `{ a(b: "p"}mutation{x") { c } }`.
+# Wider than gh 2.89.0's own pattern, which takes `:owner`, `:repo` and `:branch` only at a
+# word's end, and in lower case.
+GH_FIELD_PLACEHOLDER = re.compile(
+    r":(?:owner|repo|branch)|\{(?:owner|repo|branch)\}", re.IGNORECASE
+)
+
+
+def _check_gh_graphql(fields: list[_GhField], methods: list[str]) -> None:
+    r"""Validate ``gh api graphql``: a POST of a document that only queries, with its variables.
+
+    On gh 2.89.0, ``gh api graphql`` posts its fields to the host's GraphQL endpoint as JSON: the
+    field ``query``, the document, and ``operationName`` at the top, and every other one under
+    ``variables``. A variable is a value the document reads, and can't make it write, so what
+    decides is the document, which ``_check_graphql_document`` reads. The rest of the call is
+    read as for a REST GET, by ``_check_gh``:
+
+    * the method is POST, the one gh sets for a call with fields: ``-X GET`` sends them as the
+      URL's query instead
+    * exactly one field is ``query``, the document; no other field's key starts ``query[``,
+      which gh reads as the same key, nested
+    * a ``-F`` document holds nothing gh fills in (``GH_FIELD_PLACEHOLDER``), and none is read
+      from a file, which ``_check_gh`` refuses for every field
+    * no field holds a value this module didn't read: with ``-f query="$q"``, or
+      ``-f query="{ search(query: \"$q\") { issueCount } }"``, the shell's value can close the
+      string and add a mutation, and with ``-F "n=$n"``, a value ``@path`` reads the file
+    """
+    for method in methods:
+        if method.upper() != "POST":
+            raise NotReadOnly(f"gh api graphql method other than POST: {method}")
+    documents = []
+    for field in fields:
+        if field.unread:
+            raise NotReadOnly(f"gh api graphql field with a value the shell puts in: {field.text}")
+        key, _, value = field.text.partition("=")
+        if key == "query":
+            if field.flag in ("-F", "--field") and GH_FIELD_PLACEHOLDER.search(value):
+                raise NotReadOnly(f"gh api graphql document gh fills in: {value}")
+            documents.append(value)
+        elif key.startswith("query["):
+            raise NotReadOnly(f"gh api graphql field nested under the document: {field.text}")
+    if len(documents) != 1:
+        raise NotReadOnly("gh api graphql needs exactly one query field")
+    _check_graphql_document(documents[0])
+
+
+# GraphQL's lexical grammar, as its October 2021 specification defines it (section 2.1), for
+# `_graphql_tokens`: what is ignored between tokens, the punctuators but `...`, a name, a number,
+# which no `.`, name or digit may follow, and a comment, which runs to `\n` or `\r`, the line ends
+GRAPHQL_IGNORED = frozenset(" \t\n\r,")
+GRAPHQL_PUNCTUATORS = frozenset("!$&():=@[]{|}")
+GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+GRAPHQL_NUMBER = re.compile(
+    r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![._0-9A-Za-z])"
+)
+GRAPHQL_COMMENT = re.compile(r"#[^\n\r]*")
+# A string on one line, with no escape but those the grammar lists: a lexer that took another,
+# or a line end, could end it elsewhere. Not `\u{...}`, which later drafts add.
+GRAPHQL_STRING = re.compile(r'"(?:[^"\\\n\r]|\\["\\/bfnrt]|\\u[0-9A-Fa-f]{4})*"')
+# A block string with no `"` and no backslash in it, which ends at the first `"""` however a
+# lexer reads the grammar's `\"""` escape, or a run of quotes before the end
+GRAPHQL_BLOCK_STRING = re.compile(r'"""[^"\\]*"""')
+# Characters some lexer may read as a line's end, or as the input's, where the grammar reads
+# neither: control characters but the tab and the 2 line ends, and Unicode's line and paragraph
+# separators. And a `\r` with no `\n` after it, a line's end to the grammar that a lexer may read
+# through: Ruby 3.3's `$` matches before a `\n` alone, so `/#.*$/` ran on past it to the `\n`.
+GRAPHQL_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]|\r(?!\n)")
+# What stands for a string and for a number in what `_graphql_tokens` gives: no name starts
+# with either
+GRAPHQL_STRING_MARK = '"'
+GRAPHQL_NUMBER_MARK = "0"
+GRAPHQL_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+
+
+def _check_graphql_document(document: str) -> None:
+    """Refuse a GraphQL document unless each of its definitions is a query or a fragment.
+
+    Each definition is read as the grammar spells an executable one (section 2.2), up to its
+    selection set, from ``{`` to the ``}`` that closes it, which ends it:
+
+    * ``{``, the query with no keyword
+    * ``query``, then a name and variables in parentheses, each optional, then directives
+    * ``fragment``, a name, ``on`` and a type's name, then directives
+
+    A directive is ``@`` and a name, then arguments in parentheses, which are optional. What a
+    selection set or parentheses hold is read only for its brackets: no operation starts in
+    them, and a ``mutation`` in a string, as in ``search(query: "mutation")``, is data. Any
+    other definition is refused, a ``mutation`` or ``subscription`` operation among them. The
+    tokens are ``_graphql_tokens``'.
+    """
+    tokens = _graphql_tokens(document)
+    if not tokens:
+        raise NotReadOnly("gh api graphql with an empty document")
+    index = 0
+    while index < len(tokens):
+        keyword = tokens[index]
+        if keyword == "{":
+            index = _graphql_group_end(tokens, index)
+            continue
+        if keyword == "query":
+            index += 1
+            if _is_graphql_name(tokens, index):
+                index += 1
+            if tokens[index : index + 1] == ["("]:
+                index = _graphql_group_end(tokens, index)
+        elif keyword == "fragment":
+            if not (
+                _is_graphql_name(tokens, index + 1)
+                and tokens[index + 2 : index + 3] == ["on"]
+                and _is_graphql_name(tokens, index + 3)
+            ):
+                raise NotReadOnly("gh api graphql fragment with no name or no type")
+            index += 4
+        else:
+            raise NotReadOnly(f"gh api graphql definition that is not a query: {keyword}")
+        while tokens[index : index + 1] == ["@"] and _is_graphql_name(tokens, index + 1):
+            index += 2
+            if tokens[index : index + 1] == ["("]:
+                index = _graphql_group_end(tokens, index)
+        if index == len(tokens):
+            raise NotReadOnly(f"gh api graphql {keyword} with no selection")
+        if tokens[index] != "{":
+            raise NotReadOnly(f"gh api graphql {keyword} with {tokens[index]} before its selection")
+        index = _graphql_group_end(tokens, index)
+
+
+def _is_graphql_name(tokens: list[str], index: int) -> bool:
+    """Whether the token at ``index`` is a name: a keyword is one too."""
+    return index < len(tokens) and GRAPHQL_NAME.fullmatch(tokens[index]) is not None
+
+
+def _graphql_group_end(tokens: list[str], start: int) -> int:
+    """The index past the bracket that closes the one at ``start``, which the tokens nest in."""
+    expected: list[str] = []
+    for index in range(start, len(tokens)):
+        token = tokens[index]
+        if token in GRAPHQL_CLOSERS:
+            expected.append(GRAPHQL_CLOSERS[token])
+        elif token in GRAPHQL_CLOSERS.values():
+            if not expected or token != expected.pop():
+                raise NotReadOnly(f"gh api graphql document whose brackets don't match: {token}")
+            if not expected:
+                return index + 1
+    raise NotReadOnly("gh api graphql document with a bracket left open")
+
+
+def _graphql_tokens(document: str) -> list[str]:
+    r"""The tokens of a GraphQL document, a list of punctuators, names and marks.
+
+    Each punctuator and name as written, ``GRAPHQL_STRING_MARK`` for a string and
+    ``GRAPHQL_NUMBER_MARK`` for a number. Strict, so that it ends each string and comment where
+    a server's lexer does: a character, an escape or a string the grammar doesn't define is
+    refused, and so are a control character, a ``\r`` with no ``\n`` after it, and a block
+    string a lexer may read another way (``GRAPHQL_CONTROL``, ``GRAPHQL_BLOCK_STRING``).
+    """
+    control = GRAPHQL_CONTROL.search(document)
+    if control is not None:
+        raise NotReadOnly(f"gh api graphql document with a control character: {control.group()!r}")
+    tokens: list[str] = []
+    index = 0
+    while index < len(document):
+        char = document[index]
+        if char in GRAPHQL_IGNORED:
+            index += 1
+            continue
+        if document.startswith("...", index):
+            tokens.append("...")
+            index += 3
+            continue
+        if char in GRAPHQL_PUNCTUATORS:
+            tokens.append(char)
+            index += 1
+            continue
+        if char == "#":
+            match, token = GRAPHQL_COMMENT.match(document, index), None
+        elif char == '"':
+            block = document.startswith('"""', index)
+            string = GRAPHQL_BLOCK_STRING if block else GRAPHQL_STRING
+            match, token = string.match(document, index), GRAPHQL_STRING_MARK
+        elif (match := GRAPHQL_NAME.match(document, index)) is not None:
+            token = match.group()
+        else:
+            match, token = GRAPHQL_NUMBER.match(document, index), GRAPHQL_NUMBER_MARK
+        if match is None:
+            raise NotReadOnly(
+                f"gh api graphql document this module doesn't read from: {document[index:]}"
+            )
+        if token is not None:
+            tokens.append(token)
+        index = match.end()
+    return tokens
 
 
 # The `gh` subcommands read by `_check_gh_read`, keyed by (group, verb). Each entry is the bare
@@ -4515,6 +4741,95 @@ def _gh_give_up(words: list[str], rewritten: list[bool], start: int, reason: str
     """
     _check_gh_jq(words[start:], rewritten[start:])
     raise NoOpinion(reason)
+
+
+def _unread_words(
+    tokens: list[str],
+    live_globs: list[bool],
+    spliced: list[bool],
+    parts: list[tuple[str, str]],
+    known_values: dict[str, list[str] | None],
+) -> list[bool]:
+    """Word by word, whether the program gets text this module didn't read, for ``gh api``.
+
+    ``_rewritten_words``, save a value the command sets: ``_check_variants`` reads the word with
+    each of them in its place, so ``for f in .a .b; do gh api r --jq "$f"; done`` is read as
+    ``--jq .a`` and as ``--jq .b``. A word with a value it didn't read stays as spelled there,
+    as ``_arg_variants`` says, so ``--jq ".x | $f"`` reads ``$f`` as jq's variable where gh gets
+    the shell's value, ``| $ENV.GH_TOKEN`` among them. A word with more shapes than
+    ``_word_shapes`` reads counts as unread.
+
+    So do the words zsh rewrites where bash doesn't, which ``_word_shapes`` reads as bash does:
+    one where zsh reads past a name, ``_zsh_reads_past_a_name``, and one that spells an
+    operator of zsh's ``EXTENDED_GLOB`` unquoted, ``ZSH_GLOB_OPERATOR``, which a startup file
+    can set: zsh may then pass the name of a file the word matches, as for ``{a}#^b``, any
+    number of ``}`` and then anything but ``b``. A value an unquoted expansion puts in counts
+    too, ``_zsh_globs_a_value``, and so does a word of one spliced whole, as ``$q`` in
+    ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word, which zsh's
+    ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads, for the
+    expansion of a ``~`` and of a leading ``=``. A quoted splice's token is a placeholder.
+    """
+    unread = []
+    for token, glob, from_splice in zip(tokens, live_globs, spliced, strict=True):
+        if from_splice:
+            unread.append(
+                ZSH_GLOB_OPERATOR.search(token) is not None or _carries_tilde_or_equals(token)
+            )
+            continue
+        shapes = _word_shapes(token, parts, known_values)
+        unread.append(
+            glob
+            or _carries_tilde_or_equals(token)
+            or _carries_arithmetic(token, parts)
+            or ZSH_GLOB_OPERATOR.search(PLACEHOLDER.sub("x", token)) is not None
+            or _zsh_globs_a_value(token, known_values)
+            or _zsh_reads_past_a_name(token, parts)
+            or shapes is None
+            or any(UNREAD_VALUE in shape or OPERATOR_VALUE in shape for shape in shapes)
+        )
+    return unread
+
+
+def _zsh_globs_a_value(token: str, known_values: dict[str, list[str] | None]) -> bool:
+    """Whether an unquoted expansion in ``token`` puts in a value that spells a zsh operator.
+
+    zsh's ``GLOB_SUBST`` matches such a value as a pattern, as bash matches its own wildcards,
+    which ``_unclean_expansion`` refuses: with ``EXTENDED_GLOB`` too, zsh may pass a file's
+    name for ``x$q`` with ``q='#^b'``. Any ``~`` counts, since the text in front of the use decides
+    whether it starts the word. A name whose values this module didn't read is unread already.
+    """
+    return any(
+        any(ZSH_GLOB_OPERATOR.search(value) or "~" in value for value in values)
+        for match in UNQUOTED_EXPANSION.finditer(PLACEHOLDER.sub("", token))
+        if (values := known_values.get(match.group(1)))
+    )
+
+
+# What zsh reads after an unbraced `$name`, where bash leaves it as text: a subscript, as in
+# `$q[1]`, and a modifier, as in `$q:h` and `$q:s/x/@/`. Braces end the name for both shells, as
+# in `${q}[1]`.
+ZSH_NAME_SUFFIX = frozenset("[:")
+
+
+def _zsh_reads_past_a_name(token: str, parts: list[tuple[str, str]]) -> bool:
+    r"""Whether zsh reads a subscript or a modifier after an unbraced ``$name`` in ``token``.
+
+    In unquoted text and in double quotes alike: with ``q='\\'``, zsh gives ``"$q[1]"`` the
+    one backslash, where bash gives both and ``[1]``, and with ``n=x/f``, ``"$n:s/x/@/"`` is
+    ``@/f``, a file a ``-F`` field reads. A quote between the name and the suffix ends the name
+    for both, as in ``$q'[1]'`` and ``"$q"[1]``, so each piece is read alone.
+    """
+    pieces = PLACEHOLDER.split(token)
+    texts = pieces[0::2]
+    for index in pieces[1::2]:
+        kind, value = parts[int(index)]
+        if kind == DOUBLE_QUOTED:
+            texts.append(value)
+    return any(
+        match.group(2) is not None and text[match.end() : match.end() + 1] in ZSH_NAME_SUFFIX
+        for text in texts
+        for match in TEXT_EXPANSION.finditer(text)
+    )
 
 
 def _word_is_built(word: str) -> bool:
@@ -5775,7 +6090,11 @@ def _check_command(
 
     # Fail-closed dispatch: either a dedicated validator, a purely read-only program, or reject
     if program in PROGRAM_VALIDATORS:
-        PROGRAM_VALIDATORS[program](args)
+        if program == "gh":
+            # `gh api`, which refuses a `--jq` filter that holds a value this module didn't read
+            _check_gh(args, _unread_words(arg_tokens, live_globs, spliced, parts, known_values))
+        else:
+            PROGRAM_VALIDATORS[program](args)
         # The validator read each word as spelled. With the values the command sets in place,
         # a word can be another flag: `q=o; sort -${q}ut in` is `sort -out in`, and
         # `q=''; r=-o; sort ${q}${r}ut in` is too. Each list the program can get is read again.
