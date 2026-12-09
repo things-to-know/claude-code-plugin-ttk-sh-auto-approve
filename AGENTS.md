@@ -341,6 +341,9 @@ insists on its own filename, symlink to this file rather than copying it.
     - Not in a repository whose config is its own, unpacked in a granted directory
     - Any directory holding a `HEAD` is a git directory to the hook (`_git_dir_at`): git may
       take one for it by what `HEAD` holds, a link into `refs/` included
+    - A `.git` file and a `commondir` read as git reads them (`_git_file_as_git_reads`), #222
+      - A space git keeps leads where git goes: `gitdir:  <dir>`, with 2 spaces, names ` <dir>`
+        below the `.git` file's directory, and a trailing space the sibling whose name ends in one
     - Not in a command that makes a link (`_PLANNED_LINKS`): it may be the `.git` git reads,
       which isn't on the disk yet
     - For `-C`, from which git finds the repository, and for a directory a `pushd` moves git or

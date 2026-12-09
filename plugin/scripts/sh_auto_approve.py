@@ -8672,8 +8672,10 @@ def _git_config_trusted(path: str, scope: _ReadScope) -> bool:
     The repository is the one git finds from ``path`` up (`_git_dir_at`); none is no config to
     read. `GIT_DIR` or `GIT_WORK_TREE` in the environment puts it anywhere, and so is not trusted.
     Nor is git in a command that makes a link (`_PLANNED_LINKS`): it may be the `.git`, `HEAD` or
-    `commondir` git reads, which isn't on the disk yet for this module to read. A pointer is
-    placed as git places it, a link before the `..` after it, which `_in_scope` resolves.
+    `commondir` git reads, which isn't on the disk yet for this module to read. A pointer, a
+    `.git` file or a `commondir`, is read as git reads it (`_git_file_as_git_reads`), so that a
+    space git keeps leads where git goes (#222), and placed as git places it, a link before the
+    `..` after it, which `_in_scope` resolves.
     """
     if os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE") or _PLANNED_LINKS:
         return False
@@ -8687,10 +8689,13 @@ def _git_config_trusted(path: str, scope: _ReadScope) -> bool:
         return False
     common = git_dir
     if os.path.lexists(os.path.join(git_dir, "commondir")):
-        line = _git_pointer(Path(git_dir, "commondir"))
-        if line is None:
+        try:
+            text = _git_file_as_git_reads(os.path.join(git_dir, "commondir"))
+        except OSError:
             return False
-        common = os.path.join(git_dir, line)
+        if text is None:
+            return False
+        common = os.path.join(git_dir, text)
     trusted = copy.copy(scope)
     trusted.grants, trusted.git = NO_READ_GRANTS, False
     return _in_scope(git_dir, trusted) and _in_scope(common, trusted)
@@ -8703,15 +8708,23 @@ def _git_dir_at(directory: str) -> str | None:
     `HEAD`, as a bare repository or a worktree's git directory does. git decides by what `HEAD`
     holds, a link into `refs/` included, and by the `objects` and `refs` of the common directory
     `commondir` names: any `HEAD` is one here, which only costs a prompt where git disagrees.
+
+    A `.git` file names the path after exactly `gitdir: `, placed from ``directory``: git reads
+    `gitdir:  <dir>`, with 2 spaces, as ` <dir>` below ``directory``, and `gitdir: <dir> ` as the
+    sibling of `<dir>` whose name ends in a space. A file it won't read, or that names no path so,
+    is "".
     """
     dot_git = os.path.join(directory, ".git")
     if os.path.isdir(dot_git):
         return dot_git
     if os.path.lexists(dot_git):
-        line = _git_pointer(Path(dot_git))
-        if line is None or not line.startswith("gitdir:"):
+        try:
+            text = _git_file_as_git_reads(dot_git)
+        except OSError:
             return ""
-        return os.path.join(directory, line[len("gitdir:") :].strip())
+        if text is None or not text.startswith("gitdir: ") or text == "gitdir: ":
+            return ""
+        return os.path.join(directory, text[len("gitdir: ") :])
     if os.path.lexists(os.path.join(directory, "HEAD")):
         return directory
     return None
