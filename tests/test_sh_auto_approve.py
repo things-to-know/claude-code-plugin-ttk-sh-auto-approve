@@ -12630,6 +12630,229 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
 
+    def test_a_word_that_holds_a_value_the_hook_did_not_read(self):
+        """Refused outright, wherever it stands, as a filter is. In bash, gh 2.89.0 built a request
+        with the file's text as `q` for `-F "q=$q"` with `q=@/etc/hostname`, and a GET to
+        `/graphql` with the document as its query for the endpoint `"g$v"` with `v=raphql`. Under
+        zsh's `GLOB_SUBST`, a value's `|` alternates within a path component, so beside files
+        `+5m` and `-XDELETE`, `--cache 1h$v` with `v='x|+5m|-XDELETE'` was
+        `--cache +5m -XDELETE` on zsh 5.9, for which gh 2.89.0 built a DELETE; beside a directory
+        `ref=@`, `ref=$v` was `ref=@` and the path the rest of the value names, a file `-F`
+        reads; and beside files of those names, `'Accept:'$v` and `'g'$v` were
+        `X-HTTP-Method-Override:DELETE` and `graphql`. A value the command sets is read in its
+        place, each value of a loop's list, a binding after `do`, `then` or `{` and a loop around
+        a substitution included, and a quoted use stays as written. Save past the start of a GET's
+        path, as the next test has it. At a cost: a value from a substitution in a `-f` field,
+        which gh sends as it is."""
+        up = "/".join([".."] * 12)
+        for control in (
+            'for v in main; do gh api repos/o/r/contents/README.md -X GET -F "ref=$v"; done',
+            'for v in a b; do gh api search/issues -X GET -f q="$v"; done',
+            'for q in a b; do gh api search/issues -X GET -f q="$q"; done',
+            'n=72; gh api "repos/o/r/issues/$n"',
+            'for n in 1 2; do gh api "repos/o/r/issues/$n"; done',
+            'for r in a b; do for n in 1 2; do gh api "repos/o/$r/issues/$n"; done; done',
+            'if true; then for n in 1 2; do gh api "repos/o/r/issues/$n"; done; fi',
+            '{ for n in 1 2; do gh api "repos/o/r/issues/$n"; done; }',
+            'for x in a; do n=1; gh api "repos/o/r/issues/$n"; done',
+            'if true; then n=1; gh api "repos/o/r/issues/$n"; fi',
+            '{ true; n=1; gh api "repos/o/r/issues/$n"; }',
+            'for n in 1 2; do echo "$(gh api "repos/o/r/issues/$n")"; done',
+            "for v in 'x|+5m|-XDELETE'; do gh api repos/o/r --cache 1h\"$v\"; done",
+            "for v in 'x|+=b|-XDELETE'; do gh api repos/o/r -X GET -f q=\"$v\"; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -p x\"$v\"; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -t x\"$v\"; done",
+            (
+                f"for v in 'x|ref=@/{up}/etc/hostname'; do"
+                ' gh api repos/o/r/contents/README.md -X GET -F ref="$v"; done'
+            ),
+            (
+                "for v in 'x|X-HTTP-Method-Override:DELETE'; do"
+                " gh api repos/o/r -H 'Accept:'\"$v\"; done"
+            ),
+            "for v in 'x|graphql'; do gh api 'g'\"$v\" -X GET -f query='mutation { x }'; done",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            'gh api search/issues -X GET -F "q=$q"',
+            'q=$(cat f); gh api search/issues -X GET -F "q=$q"',
+            "v=$(printf raphql); gh api \"g$v\" -X GET -f query='mutation { x }'",
+            'gh api repos/o/r -H "Accept: $x"',
+            'gh api search/issues -X GET -f "q=$q"',
+            # After the body that binds it, or bound again in a substitution
+            'if false; then n=1; fi; gh api search/issues -X GET -f "q=$n"',
+            (
+                "for x in a; do for n in 1 2; do true; done; done;"
+                ' gh api search/issues -X GET -f "q=$n"'
+            ),
+            'for n in 1 2; do echo "$(n=$(cat f); gh api search/issues -X GET -f "q=$n")"; done',
+            "for v in 'x|+5m|-XDELETE'; do gh api repos/o/r --cache 1h$v; done",
+            "for v in 'x|+=b|-XDELETE'; do gh api repos/o/r -X GET -f q=$v; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -p x$v; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -t x$v; done",
+            (
+                f"for v in 'x|ref=@/{up}/etc/hostname'; do"
+                " gh api repos/o/r/contents/README.md -X GET -F ref=$v; done"
+            ),
+            (
+                "for v in 'x|X-HTTP-Method-Override:DELETE'; do"
+                " gh api repos/o/r -H 'Accept:'$v; done"
+            ),
+            "for v in 'x|graphql'; do gh api 'g'$v -X GET -f query='mutation { x }'; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_a_path_that_holds_a_value_the_hook_did_not_read(self):
+        """Approved past the start of the path, `repos/` or another, which keeps the request on
+        the API's host whatever follows. gh requests an endpoint that holds `://` as a URL: with
+        the rest of one and a file's text in `s`, gh 2.89.0 sent the text to the host `s` names for
+        `"http$s"` and `"http:/$s"`, and made no request for `"repos/o/$s"` or `"/repos/o/$s"` with
+        `s=x://...`, `unsupported protocol scheme ""`. Only for a value that
+        is one word, a quoted name, trim or substring: bash passes `"repos/$@"` and
+        `"repos/${a[@]}"`, and zsh `"repos/$=s"`, as several words, where a later `-XDELETE` is a
+        flag."""
+        for path in (
+            '"repos/o/r/commits/$s/check-runs"',
+            '"/repos/o/r/commits/$s"',
+            '"repos/$s/issues"',
+            'repos/o/r/commits/"$s"',
+            '"repos/o/r/issues/${s}"',
+            '"repos/${s%%/*}/issues/${s##*/}"',
+            '"repos/o/r/commits/${s:0:12}"',
+            '"repos/o/r/issues/$s" --paginate --jq .title',
+            '"repos/o/r/issues/$s" -H "Accept: application/json"',
+            '"repos/o/r/issues/$s" -X GET -f per_page=5',
+            '-X GET "repos/o/r/issues/$s"',
+        ):
+            with self.subTest(path=path):
+                self.assert_allowed(f"s=$(cat f); gh api {path}")
+                self.assert_allowed(f"gh api {path}", "a value of the environment")
+        for control in (
+            'if false; then n=1; fi; gh api "repos/o/r/issues/$n"',
+            'for x in a; do for n in 1 2; do true; done; done; gh api "repos/o/r/issues/$n"',
+            'for n in 1 2; do echo "$(n=$(cat f); gh api "repos/o/r/issues/$n")"; done',
+            'for r in repos/a repos/b; do s=$(cat f); gh api "$r/issues/$s"; done',
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for words in (
+            # The start of the endpoint, a `:` in front of its first `/` included
+            '"http$s"',
+            '"https:$s"',
+            '"http:/$s"',
+            '"https:/$s"',
+            '"https://$s"',
+            '"g$s"',
+            '"repos$s"',
+            '"graphql/$s"',
+            '"/graphql/$s" -X GET -f "query={ a }"',
+            '"$s/issues"',
+            '"//repos/$s"',
+            '"Repos/$s"',
+            # Any other word, one that starts as a path does included
+            'search/issues -X GET -F "q=$s"',
+            'search/issues -X GET -f "q=$s"',
+            'search/issues -X GET -f "repos/$s"',
+            'search/issues -X GET -f "$s=1"',
+            'repos/o/r -H "Accept: $s"',
+            'repos/o/r --cache "$s"',
+            'repos/o/r --cache "repos/$s"',
+            'repos/o/r -t "repos/$s"',
+            'repos/o/r --jq "$s"',
+            'repos/o/r --jq "repos/$s"',
+            'repos/o/r --hostname "$s"',
+            'repos/o/r -X "$s"',
+            'graphql -f "query=$s"',
+            "graphql -f query='{ a }' -f \"v=repos/$s\"",
+            # Not a GET, or another endpoint beside it
+            '"repos/o/r/$s" -X DELETE',
+            '"repos/o/r/$s" -f a=b',
+            '"repos/o/r/$s" "repos/o/r"',
+            # Several words, or text a shell may read otherwise
+            "repos/o/r/$s",
+            '"repos/o/r/$@"',
+            '"repos/o/r/${@:1}"',
+            '"repos/o/r/${s[@]}"',
+            '"repos/o/r/${s[@]%%x}"',
+            '"repos/o/r/${!s@}"',
+            '"repos/o/r/$=s"',
+            '"repos/o/r/${=s}"',
+            '"repos/o/r/${s:-$@}"',
+            '"repos/o/r/${s%$@}"',
+            '"repos/o/r/$s[1]"',
+            '"repos/o/r/$s:t"',
+            '"repos/o/r/$(cat f)"',
+            # At a cost: one word each
+            '"repos/o/r/$1"',
+            '"repos/o/r/${s:-x}"',
+            '"repos/o/r/${s/a/b}"',
+        ):
+            with self.subTest(words=words):
+                self.assert_refused_outright(f"s=$(cat f); gh api {words}")
+
+    def test_a_tilde_or_a_zsh_operator_where_a_shell_reads_it(self):
+        """A `~` with a literal character other than `=` or `:` in front of it starts no
+        tilde-prefix, and is zsh's exclusion operator only beside a wildcard: bash 5.2.21, and
+        zsh 5.9 with `EXTENDED_GLOB` and `MAGIC_EQUAL_SUBST`, passed `HEAD~1`, `contents/~/x`,
+        `q=x~/y` and `'a'~/x` as written. So those are read as written, the `--jq` filter `.a~b`
+        among them. Refused outright: a `~` zsh expands after the start, an `=` or a `:` and
+        text that may be empty, as it made `""~/x`, and `$v~/x` with `v=`, the home directory's
+        `x`, and after a value that ends with a `:`, as for `q=x$v~/y` with `v=a:`; a `~` beside
+        a wildcard, as zsh made `d/HEAD*~*1` into `d/HEAD` beside files `d/HEAD` and `d/HEAD1`;
+        and a `#` or a `^`, pattern characters on their own, as zsh made the endpoint `g#raphql`
+        into `graphql` beside a file of that name."""
+        for control in (
+            "gh api repos/o/r/compare/main...HEAD~1",
+            "gh api 'repos/o/r/commits/HEAD~1'",
+            "gh api repos/o/r/commits/HEAD~1 --jq .sha",
+            "gh api repos/o/r/contents/~/x",
+            "gh api repos/o/r/contents/~user/x",
+            "gh api repos/o/r --jq .a~b",
+            "gh api search/issues -X GET -f q=x~/y",
+            "gh api graphql -f query='{ a(b: \"x\") { c } }' -f v=HEAD~1",
+            "for v in a b; do gh api repos/o/r/contents/x~$v; done",
+            "for s in a b; do gh api repos/o/r/commits/$s~1; done",
+            "for v in a ''; do gh api repos/o/r/contents/$v~/y; done",
+            "v=a; gh api search/issues -X GET -f q=x$v~/y",
+            "gh api repos/o/r/contents/'a'~/x",
+            "gh api search/issues -X GET -f q'='~/x",
+            "gh api 'repos/o/r/commits/HEAD*~*1'",
+            "gh api repos/o/r/commits/HEAD'*'~1",
+            "gh api 'g#raphql' -X GET -f query='mutation { x }'",
+            "gh api search/issues -X GET -f 'q=a#b'",
+            "gh api search/issues -X GET -f 'q=a^b'",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            "gh api ~/x",
+            "gh api ~user/x",
+            'gh api ""~/x',
+            "gh api ''~/x",
+            "v=; gh api $v~/x",
+            'v=; gh api "$v"~/x',
+            "v=; gh api ${v:-${v}}~/x",
+            "gh api search/issues -X GET -f q=~/x",
+            'gh api search/issues -X GET -f q=""~/x',
+            "v=; gh api search/issues -X GET -f q=$v~/x",
+            "v=a:; gh api search/issues -X GET -f q=x$v~/y",
+            'v=a:; gh api search/issues -X GET -f q=x"$v"~/y',
+            "gh api search/issues -X GET -f q=a:~/x",
+            "gh api search/issues -X GET -f q=a':'~/x",
+            "gh api repos/o/r/commits/HEAD*~*1",
+            "gh api repos/o/r/commits/HEAD~1*",
+            "gh api repos/o/r/commits/HEAD~#",
+            "gh api g#raphql -X GET -f query='mutation { x }'",
+            "gh api search/issues -X GET -f q=a#b",
+            "gh api search/issues -X GET -f q=a^b",
+            "for v in '#'; do gh api repos/o/r/contents/x~$v; done",
+            "for v in 'a*'; do gh api repos/o/r/contents/x~$v; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
     def test_an_escaped_dollar_in_double_quotes_is_read_as_a_value(self):
         r"""At a cost: `_word_shapes` reads a `$` that a backslash makes literal inside double
         quotes as an expansion, so `--jq ".x | \$f"` is refused too, though the shell passes
