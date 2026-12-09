@@ -4169,10 +4169,10 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
       that only queries, since one can hold a mutation
     * headers are limited to ``Accept`` and the API version, since a header can override a
       method; ``--verbose`` is refused, since it prints the request, credentials included
-    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``;
-      and a filter that holds a value this module didn't read is refused, as
-      ``_check_gh_filter`` refuses it
+    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``
     * an unknown flag, or a bundle such as ``-iX``, is refused rather than guessed at
+    * no word holds text this module didn't read, wherever it stands: what is read below is
+      the word as written
 
     ``unread`` says, word by word, whether gh gets text this module didn't read
     (``_unread_words``). None reads each word as written, as for a list ``_check_variants``
@@ -4185,6 +4185,15 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
 
     if unread is None:
         unread = [False] * len(args)
+    # A value this module didn't read is any text: in bash, `@path` in `-F "q=$q"`, which gh
+    # reads and sends, or `raphql` in the endpoint `"g$v"`, which makes it `graphql`. And zsh's
+    # `GLOB_SUBST` matches a value an unquoted expansion puts in as a pattern, which can give
+    # several words: beside files `+5m` and `-XDELETE`, `--cache 1h$v` with `v='x|+5m|-XDELETE'`
+    # is `--cache +5m -XDELETE`, for which gh 2.89.0 built a DELETE. So a filter, a field, a
+    # header, a flag's value and the endpoint alike.
+    for word, word_unread in zip(args, unread, strict=True):
+        if word_unread:
+            raise NotReadOnly(f"gh api given a word the shell rewrites: {word}")
     endpoints: list[str] = []
     fields: list[_GhField] = []
     methods: list[str] = []
@@ -4196,8 +4205,7 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
             value = attached or (args[index + 1] if index + 1 < len(args) else "")
             if not attached:
                 index += 1
-            # The word the value is: this one for `--field=K=V`, the next for `-f K=V`
-            fields.append(_GhField(name, value, index < len(args) and unread[index]))
+            fields.append(_GhField(name, value))
             # `-F key=@path` sends a local file, and `@-` stdin, as the parameter's value
             if name in ("-F", "--field") and value.partition("=")[2].startswith("@"):
                 raise NotReadOnly(f"gh api field read from a file: {value}")
@@ -4223,8 +4231,7 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
             if name in ("-H", "--header") and not GH_API_HEADERS.match(value):
                 raise NotReadOnly(f"gh api header outside Accept and the API version: {value}")
             if name in ("-q", "--jq"):
-                # The word the value is: this one for `--jq=F`, the next for `--jq F`
-                _check_gh_filter(value, rewritten=index < len(args) and unread[index])
+                _check_gh_filter(value, rewritten=False)
         elif arg in GH_API_BARE_FLAGS:
             pass
         elif arg.startswith("-"):
@@ -4256,15 +4263,10 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
 
 
 class _GhField(NamedTuple):
-    """A ``gh api`` field, as ``_check_gh`` reads it.
-
-    Its flag, ``key=value`` as gh reads it, and whether the shell puts a value this module
-    didn't read in it (``_unread_words``).
-    """
+    """A ``gh api`` field, as ``_check_gh`` reads it: its flag, and ``key=value`` as gh reads it."""
 
     flag: str
     text: str
-    unread: bool
 
 
 # What gh fills into the value of a `-F` field from the repository it stands in, the current
@@ -4292,17 +4294,16 @@ def _check_gh_graphql(fields: list[_GhField], methods: list[str]) -> None:
       which gh reads as the same key, nested
     * a ``-F`` document holds nothing gh fills in (``GH_FIELD_PLACEHOLDER``), and none is read
       from a file, which ``_check_gh`` refuses for every field
-    * no field holds a value this module didn't read: with ``-f query="$q"``, or
-      ``-f query="{ search(query: \"$q\") { issueCount } }"``, the shell's value can close the
-      string and add a mutation, and with ``-F "n=$n"``, a value ``@path`` reads the file
+    * no field holds a value this module didn't read, which ``_check_gh`` refuses in every
+      word: with ``-f query="$q"``, or ``-f query="{ search(query: \"$q\") { issueCount } }"``,
+      the shell's value can close the string and add a mutation, and with ``-F "n=$n"``, a value
+      ``@path`` reads the file
     """
     for method in methods:
         if method.upper() != "POST":
             raise NotReadOnly(f"gh api graphql method other than POST: {method}")
     documents = []
     for field in fields:
-        if field.unread:
-            raise NotReadOnly(f"gh api graphql field with a value the shell puts in: {field.text}")
         key, _, value = field.text.partition("=")
         if key == "query":
             if field.flag in ("-F", "--field") and GH_FIELD_PLACEHOLDER.search(value):
@@ -4856,15 +4857,18 @@ def _unread_words(
     ``--jq .a`` and as ``--jq .b``. A word with a value it didn't read stays as spelled there,
     as ``_arg_variants`` says, so ``--jq ".x | $f"`` reads ``$f`` as jq's variable where gh gets
     the shell's value, ``| $ENV.GH_TOKEN`` among them. A word with more shapes than
-    ``_word_shapes`` reads counts as unread.
+    ``_word_shapes`` reads counts as unread. A ``~`` counts only where a shell may expand it,
+    ``_tilde_may_start``, not as ``HEAD~1`` spells it.
 
     So do the words zsh rewrites where bash doesn't, which ``_word_shapes`` reads as bash does:
     one where zsh reads past a name, ``_zsh_reads_past_a_name``, and one that spells an
-    operator of zsh's ``EXTENDED_GLOB`` unquoted, ``ZSH_GLOB_OPERATOR``, which a startup file
-    can set: zsh may then pass the name of a file the word matches, as for ``{a}#^b``, any
-    number of ``}`` and then anything but ``b``. A value an unquoted expansion puts in counts
-    too, ``_zsh_globs_a_value``, where it spells such an operator, or the alternation or the
-    numeric range ``GLOB_SUBST`` alone matches, and so does a word of one spliced whole, as
+    operator of zsh's ``EXTENDED_GLOB`` unquoted where zsh reads it,
+    ``_zsh_glob_operator_applies``, an option a startup file can set: zsh may then pass the
+    name of a file the word matches, as for ``{a}#^b``, any number of ``}`` and then anything
+    but ``b``, and for the endpoint ``g#raphql``, which zsh 5.9 made ``graphql`` beside a file of
+    that name. A value an unquoted expansion puts in counts too, ``_zsh_globs_a_value``, where
+    it spells such an operator, or the alternation or the numeric range ``GLOB_SUBST`` alone
+    matches, and so does a word of one spliced whole, as
     ``$q`` in ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word,
     which zsh's ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads,
     for the expansion of a ``~`` and of a leading ``=``, and which counts a ``|`` or a ``<`` as
@@ -4883,15 +4887,90 @@ def _unread_words(
         shapes = _word_shapes(token, parts, known_values)
         unread.append(
             glob
-            or _carries_tilde_or_equals(token)
+            or _tilde_may_start(token, parts, known_values)
             or _carries_arithmetic(token, parts)
-            or ZSH_GLOB_OPERATOR.search(PLACEHOLDER.sub("x", token)) is not None
+            or _zsh_glob_operator_applies(PLACEHOLDER.sub("x", token))
             or _zsh_globs_a_value(token, known_values)
             or _zsh_reads_past_a_name(token, parts)
             or shapes is None
             or any(UNREAD_VALUE in shape or OPERATOR_VALUE in shape for shape in shapes)
         )
     return unread
+
+
+# A parameter expansion in a reduced word: a braced one up to its first `}`, or a name, a number or
+# a special parameter, after any of zsh's flags `=`, `~`, `^`, `#` and `+`
+PARAMETER_EXPANSION = re.compile(r"\$(?:\{[^}]*\}|[=~^#+]?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]))")
+
+
+def _tilde_may_start(
+    token: str, parts: list[tuple[str, str]], known_values: dict[str, list[str] | None]
+) -> bool:
+    """Whether bash or zsh may rewrite this reduced word through a tilde, or zsh through ``=cmd``.
+
+    Narrower than ``_carries_tilde_or_equals``, which counts any ``~``. Both shells expand one
+    that starts the word, and one after its first ``=`` or a ``:`` after that, where the word is
+    shaped like an assignment or under zsh's ``MAGIC_EQUAL_SUBST``. zsh expands them after the
+    word's expansions, so also one with only an empty quote, or an expansion that may be empty
+    or end with an ``=`` or a ``:``, between it and such a place: zsh 5.9 made ``""~/x``,
+    ``$v~/x`` with ``v=``, and ``q=x$v~/y`` with ``v=a:``, the home directory's ``x`` and ``y``.
+    So a ``~`` counts where only empty quotes and values stand between it and the start, an
+    unquoted ``=``, a ``:``, which zsh reads at the end of a quote too, or an expansion other
+    than a name whose values the command sets, none ending with an ``=`` or a ``:``. A double
+    quote that holds an expansion counts as one. Any other ``~``, as in ``HEAD~1``,
+    ``contents/~/x``, ``.a~b`` and ``x~$v``, starts no tilde-prefix: bash 5.2.21 and zsh 5.9
+    passed those as written. Any ``=`` or ``:`` counts, which errs toward a rewrite: at a cost,
+    ``q=a=~/c`` and ``a:~/x``, which neither shell expands. A wildcard beside a ``~`` is
+    ``_zsh_glob_operator_applies``' to read.
+    """
+    if token.startswith("="):
+        return True
+
+    # Each quote and expansion as the character that stands in front of a `~` it ends at: `x` for
+    # one, `:` for a place a tilde-prefix may start, and `PLACEHOLDER_MARK` for nothing
+    def quote(match: re.Match) -> str:
+        kind, value = parts[int(match.group(1))]
+        if not value:
+            return PLACEHOLDER_MARK
+        if kind == LITERAL or (kind == DOUBLE_QUOTED and "$" not in value and "`" not in value):
+            return ":" if value.endswith(":") else "x"
+        return ":"
+
+    def expansion(match: re.Match) -> str:
+        plain = QUOTED_SPLICE_USE.fullmatch(match.group())
+        values = known_values.get(plain.group(1) or plain.group(2)) if plain else None
+        if not values or any(value[-1:] in ("=", ":") for value in values):
+            return ":"
+        return PLACEHOLDER_MARK if "" in values else "x"
+
+    marked = PARAMETER_EXPANSION.sub(expansion, PLACEHOLDER.sub(quote, token))
+    # Whether only empty quotes and values stand since the word's start or such a place. A `}`
+    # past a braced expansion's first one closes an expansion too, as in `${v:-${w}}`.
+    may_start = True
+    for char in marked:
+        if char == "~" and may_start:
+            return True
+        if char in "=:}":
+            may_start = True
+        elif char != PLACEHOLDER_MARK:
+            may_start = False
+    return False
+
+
+def _zsh_glob_operator_applies(unquoted: str) -> bool:
+    """Whether zsh's ``EXTENDED_GLOB`` may read an operator that ``unquoted`` spells.
+
+    ``unquoted`` is a reduced word with each quote's placeholder replaced by a letter. ``#`` and
+    ``^`` are pattern characters on their own: zsh 5.9 made ``q=a#b`` into ``q=b`` beside a
+    file ``q=b``, and failed ``qa^b`` with ``no matches found``. A ``~`` after the start is the
+    exclusion operator only in a word that holds a wildcard, ``_has_wildcard``, which makes the
+    word one zsh matches against the directory: beside files ``d/HEAD`` and ``d/HEAD1``, zsh
+    5.9 passed ``d/HEAD~1``, ``d/HEAD~d/HEAD1`` and ``d/HEAD1~x`` as written, and ``d/HEAD*~*1``
+    as ``d/HEAD``. The other operators, ``(``, ``|`` and ``<``, end a word.
+    """
+    if "#" in unquoted or "^" in unquoted:
+        return True
+    return "~" in unquoted[1:] and _has_wildcard(unquoted)
 
 
 # What zsh's `GLOB_SUBST` matches in a value with no other option, beside bash's wildcards and a
