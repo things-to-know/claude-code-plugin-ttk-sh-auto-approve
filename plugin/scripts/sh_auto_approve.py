@@ -4847,12 +4847,14 @@ def _unread_words(
     can set: zsh may then pass the name of a file the word matches, as for ``{a}#^b``, any
     number of ``}`` and then anything but ``b``. A value an unquoted expansion puts in counts
     too, ``_zsh_globs_a_value``, where it spells such an operator, or the alternation or the
-    numeric range ``GLOB_SUBST`` alone matches, and so does a word of one spliced whole, as
-    ``$q`` in ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word,
-    which zsh's ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads,
-    for the expansion of a ``~`` and of a leading ``=``, and which counts a ``|`` or a ``<`` as
-    a glued value's does, though ``_literal_assignments`` splices no such value today. A quoted
-    splice's token is a placeholder.
+    numeric range ``GLOB_SUBST`` alone matches, or an ``=`` that ``MAGIC_EQUAL_SUBST`` may read
+    as ``=cmd``, and so does a word of one spliced whole, as ``$q`` in
+    ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word, which zsh's
+    ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads, for the
+    expansion of a ``~`` and of a leading ``=``, and which counts a ``|`` or a ``<`` as a glued
+    value's does, though ``_literal_assignments`` splices no such value today, and a ``==`` or
+    a ``:=``, as in ``.a==ls`` and ``.x=a:=ls``, which zsh 5.9 made ``.a=/usr/bin/ls`` and
+    ``.x=a:/usr/bin/ls`` under ``MAGIC_EQUAL_SUBST``. A quoted splice's token is a placeholder.
     """
     unread = []
     for token, glob, from_splice in zip(tokens, live_globs, spliced, strict=True):
@@ -4860,6 +4862,8 @@ def _unread_words(
             unread.append(
                 ZSH_GLOB_OPERATOR.search(token) is not None
                 or _carries_tilde_or_equals(token)
+                or "==" in token
+                or ":=" in token
                 or not ZSH_PATTERN_IN_A_VALUE.isdisjoint(token)
             )
             continue
@@ -4894,15 +4898,32 @@ def _zsh_globs_a_value(token: str, known_values: dict[str, list[str] | None]) ->
     path component that holds it, its quoted text included: ``."x``, ``env`` or ``y"``, as zsh
     5.9 gave beside a file ``env``. Any ``~`` counts, since the text in front of the use decides
     whether it starts the word. A name whose values this module didn't read is unread already.
+
+    So does a value where ``MAGIC_EQUAL_SUBST``, which a startup file can set, may read an
+    ``=cmd``: zsh expands one that starts an expression, after a word's first unquoted ``=``, a
+    value's own included, and after each ``:`` that follows it. On zsh 5.9, a value that starts
+    with ``=`` or holds ``==`` or ``:=``, as ``.a=$v`` with ``v='=ls'``, ``x$v`` with
+    ``v='a==ls'`` and ``.x=$v`` with ``v='a:=ls'``, which were ``.a=/usr/bin/ls``,
+    ``xa=/usr/bin/ls`` and ``.x=a:/usr/bin/ls``; and one that holds ``=`` where the word holds
+    another after it, which a ``:`` may start, as ``x$v=ls`` with ``v='a='``, and ``x$v=ls`` and
+    ``x${v}:=ls`` with ``v='a=b:'`` and ``v='a=b'``, which were ``xa=/usr/bin/ls`` and
+    ``xa=b:/usr/bin/ls``. At a cost: ``'.a='$v``, the quoted ``=`` starting no expression, and
+    ``x${v}=ls`` with ``v='a=b'``, with no ``:`` before the second ``=``, which zsh 5.9 left as
+    they were.
     """
+    unquoted = PLACEHOLDER.sub("", token)
     return any(
         any(
             ZSH_GLOB_OPERATOR.search(value)
             or "~" in value
             or not ZSH_PATTERN_IN_A_VALUE.isdisjoint(value)
+            or value.startswith("=")
+            or "==" in value
+            or ":=" in value
+            or ("=" in value and "=" in unquoted[match.end() :])
             for value in values
         )
-        for match in UNQUOTED_EXPANSION.finditer(PLACEHOLDER.sub("", token))
+        for match in UNQUOTED_EXPANSION.finditer(unquoted)
         if (values := known_values.get(match.group(1)))
     )
 

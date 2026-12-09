@@ -12342,6 +12342,47 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
 
+    def test_an_equals_zsh_may_read_as_a_command(self):
+        """Under `MAGIC_EQUAL_SUBST`, which a startup file can set, zsh expands an `=cmd` that
+        starts an expression, after a word's first unquoted `=`, a value's own under
+        `GLOB_SUBST` included, and after each `:` that follows it. On zsh 5.9, `.a=$v` with
+        `v='=ls'` was `.a=/usr/bin/ls`, as were `.x$v` with `v='a==ls'`, `.x$v=ls` with
+        `v='a='`, and `$q` with `q='.a==ls'`; `.x=$v` with `v='a:=ls'` was `.x=a:/usr/bin/ls`, as
+        were `x$v=ls` with `v='a=b:'`, `x${v}:=ls` with `v='a=b'`, and `$q` with
+        `q='.x=a:=ls'`. So a value that starts with `=`, or holds `==` or `:=`, is refused
+        outright where it is glued unquoted, and so is one that holds `=` where the word holds
+        another after it; one spliced whole, where it holds `==` or `:=`. At a cost: `'.a='$v`,
+        the quoted `=` starting no expression, and `x${v}=ls` with `v='a=b'`, with no `:` before
+        the second `=`, which zsh 5.9 left as they were. Quotes keep the text bash reads, and so
+        does a value with a lone `=` and none after it, or a `:` with no `=` after it."""
+        for control in (
+            "for v in '=ls'; do gh api repos/o/r --jq .a=\"$v\"; done",
+            "for v in 'a=b'; do gh api repos/o/r --jq .x$v; done",
+            "for v in 'a='; do gh api repos/o/r --jq .x$v; done",
+            "q='.a=b'; gh api repos/o/r --jq $q",
+            "for v in '=ls'; do gh api search/issues -X GET -f x=\"$v\"; done",
+            "for v in 'a:=ls'; do gh api repos/o/r --jq .x=\"$v\"; done",
+            "for v in 'a:b'; do gh api search/issues -X GET -f x=$v; done",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            "for v in '=ls'; do gh api repos/o/r --jq .a=$v; done",
+            "for v in 'a==ls'; do gh api repos/o/r --jq .x$v; done",
+            "for v in 'a='; do gh api repos/o/r --jq .x$v=ls; done",
+            "q='.a==ls'; gh api repos/o/r --jq $q",
+            "for v in '=ls'; do gh api repos/o/r --jq '.a='$v; done",
+            "for v in '=ls'; do gh api search/issues -X GET -f x=$v; done",
+            "for v in 'a:=ls'; do gh api repos/o/r --jq .x=$v; done",
+            "for v in 'a:=ls'; do gh api search/issues -X GET -f x=$v; done",
+            "for v in 'a=b:'; do gh api search/issues -X GET -f x$v=ls; done",
+            "for v in 'a=b'; do gh api search/issues -X GET -f x${v}:=ls; done",
+            "q='.x=a:=ls'; gh api repos/o/r --jq $q",
+            "for v in 'a=b'; do gh api search/issues -X GET -f x${v}=ls; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
     def test_help_and_a_scheme_relative_endpoint(self):
         """Merged from the parallel validator. `--help` sends nothing and is the call that first
         prompted; `//host/path` is refused whichever way gh reads it."""
