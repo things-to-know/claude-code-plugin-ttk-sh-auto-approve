@@ -257,6 +257,16 @@ insists on its own filename, symlink to this file rather than copying it.
           document is read as written, `$q`
     - No `-F` document with a placeholder gh fills in from the repository
       (`GH_FIELD_PLACEHOLDER`): git lets a branch's name hold `"` and `}`
+  - `gh api` refuses a word that holds a value the hook didn't read, wherever it stands, which no
+    rule overturns (`_check_gh`)
+    - In bash, the value is any text: `@path` in `-F "q=$q"`, which gh reads and sends, or
+      `raphql` in the endpoint `"g$v"`, for which gh 2.89.0 built a GET to `/graphql`
+    - Under zsh's `GLOB_SUBST`, a `|` in an unquoted value alternates within a path component,
+      and the matches can be several words: beside files `+5m` and `-XDELETE`, `--cache 1h$v`
+      with `v='x|+5m|-XDELETE'` was `--cache +5m -XDELETE`, for which gh 2.89.0 built a DELETE
+    - A value the command sets is read in its place, as for `--jq` below (`_unread_words`)
+    - At a cost: a value from a substitution or the environment, as `$sha` in
+      `"repos/o/r/commits/$sha/check-runs"`
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each

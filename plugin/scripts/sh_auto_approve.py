@@ -4151,10 +4151,10 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
       that only queries, since one can hold a mutation
     * headers are limited to ``Accept`` and the API version, since a header can override a
       method; ``--verbose`` is refused, since it prints the request, credentials included
-    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``;
-      and a filter that holds a value this module didn't read is refused, as
-      ``_check_gh_filter`` refuses it
+    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``
     * an unknown flag, or a bundle such as ``-iX``, is refused rather than guessed at
+    * no word holds text this module didn't read, wherever it stands: what is read below is
+      the word as written
 
     ``unread`` says, word by word, whether gh gets text this module didn't read
     (``_unread_words``). None reads each word as written, as for a list ``_check_variants``
@@ -4167,6 +4167,15 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
 
     if unread is None:
         unread = [False] * len(args)
+    # A value this module didn't read is any text: in bash, `@path` in `-F "q=$q"`, which gh
+    # reads and sends, or `raphql` in the endpoint `"g$v"`, which makes it `graphql`. And zsh's
+    # `GLOB_SUBST` matches a value an unquoted expansion puts in as a pattern, which can give
+    # several words: beside files `+5m` and `-XDELETE`, `--cache 1h$v` with `v='x|+5m|-XDELETE'`
+    # is `--cache +5m -XDELETE`, for which gh 2.89.0 built a DELETE. So a filter, a field, a
+    # header, a flag's value and the endpoint alike.
+    for word, word_unread in zip(args, unread, strict=True):
+        if word_unread:
+            raise NotReadOnly(f"gh api given a word the shell rewrites: {word}")
     endpoints: list[str] = []
     fields: list[_GhField] = []
     methods: list[str] = []
@@ -4178,8 +4187,7 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
             value = attached or (args[index + 1] if index + 1 < len(args) else "")
             if not attached:
                 index += 1
-            # The word the value is: this one for `--field=K=V`, the next for `-f K=V`
-            fields.append(_GhField(name, value, index < len(args) and unread[index]))
+            fields.append(_GhField(name, value))
             # `-F key=@path` sends a local file, and `@-` stdin, as the parameter's value
             if name in ("-F", "--field") and value.partition("=")[2].startswith("@"):
                 raise NotReadOnly(f"gh api field read from a file: {value}")
@@ -4205,8 +4213,7 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
             if name in ("-H", "--header") and not GH_API_HEADERS.match(value):
                 raise NotReadOnly(f"gh api header outside Accept and the API version: {value}")
             if name in ("-q", "--jq"):
-                # The word the value is: this one for `--jq=F`, the next for `--jq F`
-                _check_gh_filter(value, rewritten=index < len(args) and unread[index])
+                _check_gh_filter(value, rewritten=False)
         elif arg in GH_API_BARE_FLAGS:
             pass
         elif arg.startswith("-"):
@@ -4238,15 +4245,10 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
 
 
 class _GhField(NamedTuple):
-    """A ``gh api`` field, as ``_check_gh`` reads it.
-
-    Its flag, ``key=value`` as gh reads it, and whether the shell puts a value this module
-    didn't read in it (``_unread_words``).
-    """
+    """A ``gh api`` field, as ``_check_gh`` reads it: its flag, and ``key=value`` as gh reads it."""
 
     flag: str
     text: str
-    unread: bool
 
 
 # What gh fills into the value of a `-F` field from the repository it stands in, the current
@@ -4274,17 +4276,16 @@ def _check_gh_graphql(fields: list[_GhField], methods: list[str]) -> None:
       which gh reads as the same key, nested
     * a ``-F`` document holds nothing gh fills in (``GH_FIELD_PLACEHOLDER``), and none is read
       from a file, which ``_check_gh`` refuses for every field
-    * no field holds a value this module didn't read: with ``-f query="$q"``, or
-      ``-f query="{ search(query: \"$q\") { issueCount } }"``, the shell's value can close the
-      string and add a mutation, and with ``-F "n=$n"``, a value ``@path`` reads the file
+    * no field holds a value this module didn't read, which ``_check_gh`` refuses in every
+      word: with ``-f query="$q"``, or ``-f query="{ search(query: \"$q\") { issueCount } }"``,
+      the shell's value can close the string and add a mutation, and with ``-F "n=$n"``, a value
+      ``@path`` reads the file
     """
     for method in methods:
         if method.upper() != "POST":
             raise NotReadOnly(f"gh api graphql method other than POST: {method}")
     documents = []
     for field in fields:
-        if field.unread:
-            raise NotReadOnly(f"gh api graphql field with a value the shell puts in: {field.text}")
         key, _, value = field.text.partition("=")
         if key == "query":
             if field.flag in ("-F", "--field") and GH_FIELD_PLACEHOLDER.search(value):
