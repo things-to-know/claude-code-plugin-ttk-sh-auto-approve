@@ -232,6 +232,10 @@ insists on its own filename, symlink to this file rather than copying it.
         after `pushd "$d"` is
     - And for a word `cd` that is no command, which `_directory_targets` reads as a move too, as
       in `grep -w cd README.md`
+  - A `{`, `do` or `then` after a redirection on its line is refused outright
+    (`REDIRECTED_OPENER`): bash runs it as a program of that name, and the hook strips the
+    redirection before it reads a body's opener (#178)
+    - At a cost: `echo x 2>/dev/null do` too
 - **Fail closed.** Print nothing unless the command is proven read-only. On
   any error, exit 0 with no output. Never exit 2: that blocks the call instead
   of handing it to the user. A crash or timeout also falls back to the normal
@@ -257,6 +261,10 @@ insists on its own filename, symlink to this file rather than copying it.
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each
       value (`_gh_loop_turns`)
+      - A header after `do`, `then` or `{` too, as in a nested loop (#178)
+        - Only where every use is in the body that holds it (`_body_end`)
+        - At a cost: `for x in a; do for n in 1 2; do true; done; done; gh issue view $n` is
+          read as written
       - Only where every word the shell rewrites is such a use
         - Beside a `$x` no loop binds, the command is read as written
           - So a `--jq "$f"` there is refused outright

@@ -65,9 +65,9 @@ from a command that prompted in a real session.
           RefusesReadsOutsideTheWorkingDirectories, ReadsWhereAReadRuleAllows,
           ResolvesThroughALinkTheCommandMakes, RefusesALinkARecursiveReadFollows,
           RefusesACredentialStoreAWildcardOrABaseReaches, ReadsWhatAWildcardMatches,
-          ReadsAValueOnlyWhereTheShellHoldsIt, ReadsATildeAsEachShellExpandsIt,
-          RefusesAScratchPathThroughALinkOut, ApprovesAMkdirOrTouchInTheScratchpad,
-          RefusesEgressThroughAnApprovedProgram
+          ReadsAValueOnlyWhereTheShellHoldsIt, ReadsABindingThatStartsABody,
+          ReadsATildeAsEachShellExpandsIt, RefusesAScratchPathThroughALinkOut,
+          ApprovesAMkdirOrTouchInTheScratchpad, RefusesEgressThroughAnApprovedProgram
      9  Program identity, environment, and session state
           RefusesControlOfTheEnvironmentAndTheProgram, StripsTheWrapperTheHostStrips,
           RefusesBuiltinsThatRunAProgram, RefusesSessionScopedEnvironmentHandover,
@@ -9103,6 +9103,208 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
             self.assert_refused_outright(
                 'git log "$p"; for p in main; do true; done', "git got the value p had before"
             )
+
+
+class ReadsABindingThatStartsABody(Verdicts, unittest.TestCase):
+    """A `for` header or an assignment after `do`, `then` or `{` holds in the body it starts.
+
+    #178: such a binding was none that any reader took, so `for r in o/a o/b; do for n in 1 2;
+    do gh issue view $n -R $r; done; done` left `$n` to the rules, as `for x in a; do d=./src;
+    cd $d && grep -rl PRIVATE .; done` left `$d`. The shell runs such a binding first in its
+    body, whenever it runs the body, so each reader takes it as one that starts its segment.
+    Each approval sits beside a refusal under the same setup, the path rows in
+    `a_project_below_home`, where a `cd` to an unset `d` goes to the home directory and a
+    `cat $d/lib/x.txt` reads below `/`:
+
+    * **every use is in the body that holds the binding** -- after the body, the shell may have
+      skipped it, or run it in a subshell, `_body_end`;
+    * **it runs in the shell, whatever ran before it in the body** -- not after `&&` or `||`,
+      in a pipeline or behind `&`;
+    * **it is the one binding of the name** -- as for one that starts its segment;
+    * **only after `do`, `then` or `{`** -- the 3 #178 names: one after `else`, or in a
+      condition after `if`, stays unread;
+    * **with no redirection in front of the opener** -- bash runs the word as a program there, so
+      the command is refused outright, `REDIRECTED_OPENER`.
+    """
+
+    def test_a_header_after_an_opener(self):
+        with a_project_below_home():
+            self.assert_allowed(
+                "for d in src; do cat $d/lib/x.txt; done", "the control: it starts its segment"
+            )
+            for command in (
+                "for x in a; do for d in src; do cat $d/lib/x.txt; done; done",
+                "if true; then for d in src; do cat $d/lib/x.txt; done; fi",
+                "{ for d in src; do cat $d/lib/x.txt; done; }",
+                "for x in a; do for d in sr*; do cat $d/lib/x.txt; done; done",
+                "for x in a; do for d in src; do true; done; cat $d/lib/x.txt; done",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "each use is in the body that holds the header")
+            for command in (
+                "for x in $(ls nothing); do for d in src; do true; done; done; cat $d/lib/x.txt",
+                "if false; then for d in src; do true; done; fi; cat $d/lib/x.txt",
+                "false && { for d in src; do true; done; }; cat $d/lib/x.txt",
+                "for x in a; do for d in src; do true; done | cat; cat $d/lib/x.txt; done",
+                # A pattern that matches nothing runs no turn under `nullglob` or `null_glob`
+                "for x in a; do for d in sr*; do true; done; cat $d/lib/x.txt; done",
+                # At a cost: the outer loop runs a turn, so `d` holds `src`
+                "for x in a; do for d in src; do true; done; done; cat $d/lib/x.txt",
+            ):
+                with self.subTest(command=command):
+                    self.assert_no_opinion(command, "cat read below /")
+
+    def test_an_assignment_after_an_opener(self):
+        with a_project_below_home():
+            self.assert_allowed(
+                "d=./src; cd $d && grep -rl PRIVATE .", "the control: it starts its segment"
+            )
+            for command in (
+                "for x in a; do d=./src; cd $d && grep -rl PRIVATE .; done",
+                "for x in a; do true; d=./src; cd $d && grep -rl PRIVATE .; done",
+                "if true; then d=./src; cd $d && grep -rl PRIVATE .; fi",
+                "if false; then true; elif true; then d=./src; cd $d && grep -rl PRIVATE .; fi",
+                "if true; then d=./src; if true; then cd $d && grep -rl PRIVATE .; fi; fi",
+                "{ d=./src; cd $d && grep -rl PRIVATE .; }",
+                "false || { d=./src; cd $d && grep -rl PRIVATE .; }",
+                "cat /dev/null | { d=./src; cd $d && grep -rl PRIVATE .; }",
+                # bash and zsh both take a group for the body of a `for`
+                "for x in a; { d=./src; cd $d && grep -rl PRIVATE .; }",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "each use is in the body that holds it")
+            for command in (
+                # After the body, which the shell may have skipped
+                "for x in $(ls nothing); do d=./src; done; cd $d && grep -rl PRIVATE .",
+                "if false; then d=./src; fi; cd $d && grep -rl PRIVATE .",
+                "false && { d=./src; } || { cd $d && grep -rl PRIVATE .; }",
+                # Before it, on the body's first turn
+                "for x in a b; do cd $d && grep -rl PRIVATE .; d=./src; done",
+                # Skipped, or run in a subshell
+                "for x in a; do false && d=./src; cd $d && grep -rl PRIVATE .; done",
+                "for x in a; do d=./src | cat; cd $d && grep -rl PRIVATE .; done",
+                "{ d=./src & cd $d && grep -rl PRIVATE .; }",
+                # At a cost: where the shell runs `cd`, it holds the value. One after the body,
+                # and one after `else` or `if`, which this module doesn't read
+                "{ d=./src; }; cd $d && grep -rl PRIVATE .",
+                "if false; then true; else d=./src; cd $d && grep -rl PRIVATE .; fi",
+                "if d=./src; then cd $d && grep -rl PRIVATE .; fi",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused(command, "cd went to the home directory")
+
+    def test_a_value_read_as_a_flag(self):
+        """A bare `"$f"` is read as the value the binding gives it, so a flag is the flag it is."""
+        with a_project_below_home():
+            for command in (
+                'for x in a; do f=README.md; jq . "$f"; done',
+                'if true; then f=README.md; jq . "$f"; fi',
+                'for x in a; do for f in README.md; do jq . "$f"; done; done',
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the value is no flag")
+            for command in (
+                'for x in a; do f=-f; jq . "$f" README.md; done',
+                'if true; then f=-f; jq . "$f" README.md; fi',
+                'for x in a; do for f in -f README.md; do jq . "$f"; done; done',
+                'for x in a; do for f in README.md; do f=-f; jq . "$f" README.md; done; done',
+                '{ f=README.md; }; jq . "$f"',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused(command, "jq may take its program from README.md")
+
+    def test_an_opener_after_a_redirection(self):
+        """bash runs a `{`, `do` or `then` after a redirection as a program of that name, with
+        the binding after it as an argument, and zsh 5.9 rejects it: with `d` unset, bash 5.2.21
+        wrote out of the scratchpad on the review's rows, and read the home directory. Refused
+        outright, `REDIRECTED_OPENER`, beside the same binding with no redirection in front."""
+        with a_project_below_home():
+            home = os.environ["HOME"]
+            scratch = Path(home) / "scratch"
+            scratch.mkdir()
+            write = f'd={scratch}; echo PWNED >> "$d{home}/target/rc"'
+            with with_scratchpad_dir(str(scratch)):
+                for command in (
+                    f"{{ {write}; }}",
+                    "{ d=./src; cd $d && grep -rl PRIVATE .; }",
+                    "{ d=./src; { true; }; cd $d && grep -rl PRIVATE .; }",
+                    "2>/dev/null; { d=./src; cd $d && grep -rl PRIVATE .; }",
+                    "2>/dev/null\n{ d=./src; cd $d && grep -rl PRIVATE .; }",
+                    "{ d=./src; cd $d && grep -rl PRIVATE . 2>/dev/null; }",
+                    "for x in a; do d=./src; cd $d 2>/dev/null && grep -rl PRIVATE .; done",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the control: no redirection in front")
+                for command in (
+                    f"2>/dev/null {{ {write}",
+                    f"2>/dev/null do {write}",
+                    f"2>/dev/null then {write}",
+                    f'2>/dev/null {{ d=.; grep -r PRIVATE "$d{home}"',
+                    "2>/dev/null { d=./src; cd $d && grep -rl PRIVATE .",
+                    # `_body_end` took the program `{` for a group's, closed by the first `}`
+                    (
+                        f"false && {{ d={scratch}; 2>/dev/null {{ true; }}; "
+                        f'echo PWNED >> "$d{home}/target/rc"'
+                    ),
+                    "for x in a; do 2>/dev/null { d=./src; cd $d && grep -rl PRIVATE .; done",
+                    # Each shape the stripping removes, and a line the shell continues
+                    ">/dev/null 2>&1 { d=./src; cd $d && grep -rl PRIVATE .",
+                    ">&2 { d=./src; cd $d && grep -rl PRIVATE .",
+                    "&>/dev/null { d=./src; cd $d && grep -rl PRIVATE .",
+                    "< README.md { d=./src; cd $d && grep -rl PRIVATE .",
+                    f"> {scratch}/x {{ d=./src; cd $d && grep -rl PRIVATE .",
+                    "2> /dev/null\t{ d=./src; cd $d && grep -rl PRIVATE .",
+                    "2>/dev/null \\\n{ d=./src; cd $d && grep -rl PRIVATE .",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_refused_outright(command, "bash ran `{` as a program")
+            # At a cost: the word is an argument here, where no reader took it for an opener
+            self.assert_allowed("echo x do", "the control")
+            self.assert_refused_outright("echo x 2>/dev/null do")
+
+    def test_gh_on_each_turn_of_a_nested_loop(self):
+        """`ReadsGhOnEachTurnOfALoop`, for a header after an opener: #178's rows."""
+        self.assert_allowed(
+            "for n in 1 2; do gh issue view $n -R o/a; done", "the control: one loop"
+        )
+        for command in (
+            "for r in o/a o/b; do for n in 1 2; do gh issue view $n -R $r; done; done",
+            "if true; then for n in 1 2; do gh issue view $n; done; fi",
+            "{ for n in 1 2; do gh issue view $n; done; }",
+            "for x in a; do for n in 1 2; do true; done; gh issue view $n; done",
+            "for x in a; do n=1; gh issue view $n; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "each turn is a read written out")
+        for command, why in (
+            ("for p in a; do for p in -w; do gh issue view $p; done; done", "a name bound again"),
+            (
+                "for r in o/a; do for n in 1 -w; do gh issue view $n -R $r; done; done",
+                "an inner value that starts with `-`",
+            ),
+            ("for x in a; do n=-w; gh issue view $n; done", "a flag the table doesn't list"),
+            (
+                "for x in a; do for n in 1 2; do true; done; done; gh issue view $n",
+                "at a cost: a use after the body that holds the header",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assert_no_opinion(command, why)
+        self.assert_refused_outright(
+            "for r in o/a; do for n in 1; do"
+            " gh issue view $n -R $r --json title --jq '$ENV.GH_TOKEN'; done; done"
+        )
+        with operator_rules(deny=["Bash(gh repo view o/secret*)"]):
+            self.assert_allowed(
+                "for x in a; do for r in o/a o/b; do gh repo view $r; done; done",
+                "the control: no turn the rule names",
+            )
+            for command in (
+                "for x in a; do for r in o/a o/secret; do gh repo view $r; done; done",
+                "if true; then for r in o/secret; do gh repo view $r; done; fi",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
 
 
 @contextlib.contextmanager
