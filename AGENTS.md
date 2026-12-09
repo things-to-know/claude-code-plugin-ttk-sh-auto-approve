@@ -265,6 +265,9 @@ insists on its own filename, symlink to this file rather than copying it.
         - Only where every use is in the body that holds it (`_body_end`)
         - At a cost: `for x in a; do for n in 1 2; do true; done; done; gh issue view $n` is
           read as written
+      - And a loop around a substitution, in the substitution's body, as in
+        `for n in 72 69; do echo "$(gh issue view $n)"; done` (#178)
+        - Not where the body binds the name again
       - Only where every word the shell rewrites is such a use
         - Beside a `$x` no loop binds, the command is read as written
           - So a `--jq "$f"` there is refused outright

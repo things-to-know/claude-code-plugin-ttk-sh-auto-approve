@@ -9306,6 +9306,53 @@ class ReadsABindingThatStartsABody(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
 
+    def test_a_loop_around_a_substitution(self):
+        """A substitution's body runs where the command around it does, so a bare use there of
+        a loop's name is exempt from the flag check, as in the loop's body, and `gh` reads it on
+        each turn: #178's other row. Not a name the body binds again, nor one the loop binds
+        after the substitution runs."""
+        self.assert_allowed(
+            "for n in 72 69; do gh issue view $n; done", "the control: in the loop's body"
+        )
+        for command in (
+            'for n in 72 69; do echo "$(gh issue view $n)"; done',
+            'for n in 72 69; do echo "$n $(gh issue view "$n" --json title --jq .title)"; done',
+            'for p in main; do echo "$(git log -1 "$p")"; done',
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "each turn is a read written out")
+        for command, why in (
+            ('for n in 1 2; do echo "$(n=-w; gh issue view $n)"; done', "the body binds it again"),
+            ('for n in 1 2; do echo "$(gh issue view $n; n=-w)"; done', "the body binds it again"),
+            (
+                'for n in 1 2; do echo "$(for n in -w; do gh issue view $n; done)"; done',
+                "a loop in the body binds it again",
+            ),
+            ('echo "$(gh issue view $n)"; for n in 1 2; do true; done', "a use before the loop"),
+            ('for n in 1 "$(gh issue view $n)"; do true; done', "a use in its own header"),
+            ('for n in 1 -w; do echo "$(gh issue view $n)"; done', "a value that starts with `-`"),
+        ):
+            with self.subTest(command=command):
+                self.assert_no_opinion(command, why)
+        for command in (
+            'for p in main -p; do echo "$(git log -1 "$p")"; done',
+            'for p in main; do echo "$(p=-p; git log -1 "$p")"; done',
+            (
+                "for n in 72; do"
+                ' echo "$(gh issue view "$n" --json title --jq \'$ENV.GH_TOKEN\')"; done'
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+        with operator_rules(deny=["Bash(gh repo view o/secret*)"]):
+            self.assert_allowed(
+                'for r in o/a o/b; do echo "$(gh repo view $r)"; done',
+                "the control: no turn the rule names",
+            )
+            self.assert_refused_outright(
+                'for r in o/a o/secret; do echo "$(gh repo view $r)"; done'
+            )
+
 
 @contextlib.contextmanager
 def a_project_with_tilde_traps():
