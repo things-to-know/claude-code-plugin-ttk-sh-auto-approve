@@ -300,9 +300,13 @@ insists on its own filename, symlink to this file rather than copying it.
       - As bash puts it in: a word zsh rewrites otherwise is refused, as for a subscript or a
         modifier after an unbraced `$a`, in `"$a[1]"` or `"$a:h"`, or an operator of
         `EXTENDED_GLOB`, unquoted or in a value an unquoted expansion puts in
+        - And in such a value, an alternation or a numeric range, which `GLOB_SUBST` alone
+          matches (`ZSH_PATTERN_IN_A_VALUE`): `'.'$q` with `q='"x|env|y"'` is `."x`, `env` or
+          `y"`, so zsh may pass `--jq env`
         - Spliced whole too, as `$q` in `q=.x#^b; gh api repos/o/r --jq $q`: `GLOB_SUBST` makes
           the value's word eligible for filename generation, and for the expansion of a `~` and
           of a leading `=`
+          - A `|` or a `<` too, though `_literal_assignments` splices no value that holds one
   - Operators can drop native `Bash(gh ... view|list *)` allow rules for the subcommands the hook
     reads
     - A native rule still approves `--jq '$ENV.GH_TOKEN'`, and only a native deny rule stops that

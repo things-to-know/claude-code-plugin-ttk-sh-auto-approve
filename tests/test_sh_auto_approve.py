@@ -12242,7 +12242,9 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
         `a=ex`, `".x | $a[1]nv"` is `.x | env`; and with `EXTENDED_GLOB`, which a startup file
         can set, zsh may pass a file's name for `.x#^b`, as for a value an unquoted `$q` puts in,
         under `GLOB_SUBST`, glued to text or spliced whole, where a `~` and a leading `=` are
-        expanded too. Braces or quotes keep each the text bash reads."""
+        expanded too. `GLOB_SUBST` alone matches an alternation or a numeric range in such a
+        value: with `q='"x|env|y"'`, `'.'$q` is `."x`, `env` or `y"`, and zsh may pass `env`, as
+        for `$q` with `q='."x|env|y"'`. Braces or quotes keep each the text bash reads."""
         for control in (
             'for a in .a; do gh api repos/o/r --jq "${a}[1]"; done',
             'for a in .a/b; do gh api repos/o/r --jq "${a}:h"; done',
@@ -12250,6 +12252,9 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             "for q in .a; do gh api repos/o/r --jq .x$q; done",
             "q=.x; gh api repos/o/r --jq $q",
             'q=.x#^b; gh api repos/o/r --jq "$q"',
+            "gh api repos/o/r --jq '.\"x|env|y\"'",
+            """for q in '"x|env|y"'; do gh api repos/o/r --jq '.'"$q"; done""",
+            """for q in '<->'; do gh api repos/o/r --jq '.a'"$q"; done""",
         ):
             with self.subTest(control=control):
                 self.assert_allowed(control)
@@ -12261,6 +12266,9 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             "q=.x#^b; gh api repos/o/r --jq $q",
             "q='.x~b'; gh api repos/o/r --jq $q",
             "q='=jq'; gh api repos/o/r --jq $q",
+            """for q in '"x|env|y"'; do gh api repos/o/r --jq '.'$q; done""",
+            "for q in '<->'; do gh api repos/o/r --jq '.a'$q; done",
+            """q='."x|env|y"'; gh api repos/o/r --jq $q""",
         ):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
@@ -12496,8 +12504,11 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
         with `n=x/f`, `"n=$n:h"` is `n=x`, as `"n=$n:s/x/@/"` is `n=@/f`, a file a `-F` field
         reads. With `EXTENDED_GLOB`, which a startup file can set, zsh may pass a file's name,
         another document, for `{a}#^b`, any number of `}` and then anything but `b`, as for an
-        unquoted `$q` with `q='#^b'`, under `GLOB_SUBST`, glued to text or spliced whole. Braces or
-        quotes keep each the text bash reads."""
+        unquoted `$q` with `q='#^b'`, under `GLOB_SUBST`, glued to text or spliced whole.
+        `GLOB_SUBST` alone matches an alternation or a numeric range in such a value: with
+        `q='x|query=mutation'`, the word `'query={ a(b: "'$q' M { c } #") { d } }'` is
+        `query={ a(b: "x` or `query=mutation M { c } #") { d } }`, a mutation whose comment holds
+        the rest. Braces or quotes keep each the text bash reads."""
         for control in (
             (
                 "for q in '\\\\'; do gh api graphql"
@@ -12511,6 +12522,14 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
             "q='query={a}'; gh api graphql -f $q",
             "q='query={a}#^b'; gh api graphql -f \"$q\"",
             """for q in y x; do gh api graphql -f query='{ search(query: "'$q'") { x } }'; done""",
+            (
+                "for q in 'x|query=mutation'; do gh api graphql"
+                """ -f query='{ a(b: "'"$q"' M { c } #") { d } }'; done"""
+            ),
+            (
+                "for q in '<->' x; do gh api graphql"
+                """ -f query='{ search(query: "'"$q"'") { x } }'; done"""
+            ),
         ):
             with self.subTest(control=control):
                 self.assert_allowed(control)
@@ -12527,6 +12546,14 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
             "q='query={a}#^b'; gh api graphql -f $q",
             (
                 "for q in '#^b' x; do gh api graphql"
+                """ -f query='{ search(query: "'$q'") { x } }'; done"""
+            ),
+            (
+                "for q in 'x|query=mutation'; do gh api graphql"
+                """ -f query='{ a(b: "'$q' M { c } #") { d } }'; done"""
+            ),
+            (
+                "for q in '<->' x; do gh api graphql"
                 """ -f query='{ search(query: "'$q'") { x } }'; done"""
             ),
         ):

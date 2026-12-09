@@ -4845,16 +4845,21 @@ def _unread_words(
     operator of zsh's ``EXTENDED_GLOB`` unquoted, ``ZSH_GLOB_OPERATOR``, which a startup file
     can set: zsh may then pass the name of a file the word matches, as for ``{a}#^b``, any
     number of ``}`` and then anything but ``b``. A value an unquoted expansion puts in counts
-    too, ``_zsh_globs_a_value``, and so does a word of one spliced whole, as ``$q`` in
-    ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word, which zsh's
-    ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads, for the
-    expansion of a ``~`` and of a leading ``=``. A quoted splice's token is a placeholder.
+    too, ``_zsh_globs_a_value``, where it spells such an operator, or the alternation or the
+    numeric range ``GLOB_SUBST`` alone matches, and so does a word of one spliced whole, as
+    ``$q`` in ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word,
+    which zsh's ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads,
+    for the expansion of a ``~`` and of a leading ``=``, and which counts a ``|`` or a ``<`` as
+    a glued value's does, though ``_literal_assignments`` splices no such value today. A quoted
+    splice's token is a placeholder.
     """
     unread = []
     for token, glob, from_splice in zip(tokens, live_globs, spliced, strict=True):
         if from_splice:
             unread.append(
-                ZSH_GLOB_OPERATOR.search(token) is not None or _carries_tilde_or_equals(token)
+                ZSH_GLOB_OPERATOR.search(token) is not None
+                or _carries_tilde_or_equals(token)
+                or not ZSH_PATTERN_IN_A_VALUE.isdisjoint(token)
             )
             continue
         shapes = _word_shapes(token, parts, known_values)
@@ -4871,16 +4876,31 @@ def _unread_words(
     return unread
 
 
+# What zsh's `GLOB_SUBST` matches in a value with no other option, beside bash's wildcards and a
+# group's parentheses, which `_unclean_expansion` refuses: an alternation, as in `x|y`, and a
+# numeric range, as in `<->`.
+ZSH_PATTERN_IN_A_VALUE = frozenset("|<")
+
+
 def _zsh_globs_a_value(token: str, known_values: dict[str, list[str] | None]) -> bool:
-    """Whether an unquoted expansion in ``token`` puts in a value that spells a zsh operator.
+    """Whether an unquoted expansion in ``token`` puts in a value that spells a zsh pattern.
 
     zsh's ``GLOB_SUBST`` matches such a value as a pattern, as bash matches its own wildcards,
-    which ``_unclean_expansion`` refuses: with ``EXTENDED_GLOB`` too, zsh may pass a file's
-    name for ``x$q`` with ``q='#^b'``. Any ``~`` counts, since the text in front of the use decides
+    which ``_unclean_expansion`` refuses, and may pass the name of a file it matches: with
+    ``EXTENDED_GLOB`` too, for ``x$q`` with ``q='#^b'``, and alone, for ``'.'$q`` with
+    ``q='"x|env|y"'`` (``ZSH_PATTERN_IN_A_VALUE``). zsh splits a pattern at each ``/`` before it
+    matches, and its manual gives ``x|y`` the lowest precedence, so the alternation splits the
+    path component that holds it, its quoted text included: ``."x``, ``env`` or ``y"``, as zsh
+    5.9 gave beside a file ``env``. Any ``~`` counts, since the text in front of the use decides
     whether it starts the word. A name whose values this module didn't read is unread already.
     """
     return any(
-        any(ZSH_GLOB_OPERATOR.search(value) or "~" in value for value in values)
+        any(
+            ZSH_GLOB_OPERATOR.search(value)
+            or "~" in value
+            or not ZSH_PATTERN_IN_A_VALUE.isdisjoint(value)
+            for value in values
+        )
         for match in UNQUOTED_EXPANSION.finditer(PLACEHOLDER.sub("", token))
         if (values := known_values.get(match.group(1)))
     )
