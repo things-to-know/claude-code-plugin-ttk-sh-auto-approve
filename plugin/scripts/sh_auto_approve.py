@@ -7997,7 +7997,10 @@ class _ShellState:
     only the path checks read them. ``globbed`` holds the value of each assignment that holds a
     wildcard, `_wildcard_assignments`, and the `PICKED` values of each loop wherever its header
     stands, `_wildcard_loop_values`, this command's and those around it, which only the
-    credential check reads, `_credential_values`.
+    credential check reads, `_credential_values`. ``safe`` holds the names a `for` loop over
+    literal words binds, none starting with `-`, `_safe_loop_names`, where they hold their
+    values, so that `for n in 72 69; do echo "$(gh issue view $n)"; done` is read once for
+    each value in the substitution's body too (#178).
     """
 
     __slots__ = (
@@ -8007,6 +8010,7 @@ class _ShellState:
         "globbed",
         "picked",
         "run_bases",
+        "safe",
         "shell_bases",
         "values",
     )
@@ -8022,6 +8026,7 @@ class _ShellState:
         backgrounds: bool = False,
         picked: dict[str, list[str]] | None = None,
         globbed: dict[str, list[str]] | None = None,
+        safe: frozenset[str] = frozenset(),
     ) -> None:
         self.bases = bases
         self.shell_bases = shell_bases
@@ -8031,6 +8036,7 @@ class _ShellState:
         self.backgrounds = backgrounds
         self.picked = picked or {}
         self.globbed = globbed or {}
+        self.safe = safe
 
 
 def _credential_values(state: _ShellState) -> dict[str, list[str] | None]:
@@ -11129,8 +11135,12 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     # and the body that uses it are separate segments, and `_strip_structure` discards the
     # header. A bare `"$name"` of one of these is exempt from the flag check inside
     # `_check_command`; nothing else is. An unsettled name is none: where a word uses it, it holds
-    # a value no header spells.
-    safe_names = _safe_loop_names(segments, parts, bindings, known_values) - unsettled
+    # a value no header spells. Those of the command around this one too, for a name this one
+    # doesn't bind, as for `picked` below: that one counts a use in a body, so each is settled
+    # there, and `known_values` holds its values from there too (#178)
+    safe_names = (_safe_loop_names(segments, parts, bindings, known_values) - unsettled) | {
+        name for name in (inherited.safe if inherited else ()) if name not in own_bindings
+    }
 
     # The paths a glob or `$(ls)` list gives a name, its own, and those of the command around it
     # for a name this one doesn't bind: that one counts a use in a body, so each is settled there
@@ -11165,6 +11175,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
         run_bases=run_bases,
         picked=picked,
         globbed=globbed,
+        safe=safe_names,
     )
 
     # The links an `ln` here makes, which every path below is resolved through as if they were
@@ -11208,6 +11219,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
         run_bases=run_bases,
         picked=picked,
         globbed=globbed,
+        safe=safe_names,
     )
     for kind, value in parts:
         if kind in RUNS_A_COMMAND:
