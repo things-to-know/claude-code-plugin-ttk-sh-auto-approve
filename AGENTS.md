@@ -232,6 +232,10 @@ insists on its own filename, symlink to this file rather than copying it.
         after `pushd "$d"` is
     - And for a word `cd` that is no command, which `_directory_targets` reads as a move too, as
       in `grep -w cd README.md`
+  - A `{`, `do` or `then` after a redirection on its line is refused outright
+    (`REDIRECTED_OPENER`): bash runs it as a program of that name, and the hook strips the
+    redirection before it reads a body's opener (#178)
+    - At a cost: `echo x 2>/dev/null do` too
 - **Fail closed.** Print nothing unless the command is proven read-only. On
   any error, exit 0 with no output. Never exit 2: that blocks the call instead
   of handing it to the user. A crash or timeout also falls back to the normal
@@ -253,10 +257,27 @@ insists on its own filename, symlink to this file rather than copying it.
           document is read as written, `$q`
     - No `-F` document with a placeholder gh fills in from the repository
       (`GH_FIELD_PLACEHOLDER`): git lets a branch's name hold `"` and `}`
+  - `gh api` refuses a word that holds a value the hook didn't read, wherever it stands, which no
+    rule overturns (`_check_gh`)
+    - In bash, the value is any text: `@path` in `-F "q=$q"`, which gh reads and sends, or
+      `raphql` in the endpoint `"g$v"`, for which gh 2.89.0 built a GET to `/graphql`
+    - Under zsh's `GLOB_SUBST`, a `|` in an unquoted value alternates within a path component,
+      and the matches can be several words: beside files `+5m` and `-XDELETE`, `--cache 1h$v`
+      with `v='x|+5m|-XDELETE'` was `--cache +5m -XDELETE`, for which gh 2.89.0 built a DELETE
+    - A value the command sets is read in its place, as for `--jq` below (`_unread_words`)
+    - At a cost: a value from a substitution or the environment, as `$sha` in
+      `"repos/o/r/commits/$sha/check-runs"`
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each
       value (`_gh_loop_turns`)
+      - A header after `do`, `then` or `{` too, as in a nested loop (#178)
+        - Only where every use is in the body that holds it (`_body_end`)
+        - At a cost: `for x in a; do for n in 1 2; do true; done; done; gh issue view $n` is
+          read as written
+      - And a loop around a substitution, in the substitution's body, as in
+        `for n in 72 69; do echo "$(gh issue view $n)"; done` (#178)
+        - Not where the body binds the name again
       - Only where every word the shell rewrites is such a use
         - Beside a `$x` no loop binds, the command is read as written
           - So a `--jq "$f"` there is refused outright
@@ -289,9 +310,22 @@ insists on its own filename, symlink to this file rather than copying it.
       - As bash puts it in: a word zsh rewrites otherwise is refused, as for a subscript or a
         modifier after an unbraced `$a`, in `"$a[1]"` or `"$a:h"`, or an operator of
         `EXTENDED_GLOB`, unquoted or in a value an unquoted expansion puts in
+        - And in such a value, an alternation or a numeric range, which `GLOB_SUBST` alone
+          matches (`ZSH_PATTERN_IN_A_VALUE`): `'.'$q` with `q='"x|env|y"'` is `."x`, `env` or
+          `y"`, so zsh may pass `--jq env`
+        - And a value where `MAGIC_EQUAL_SUBST` may read an `=cmd`: zsh expands one that starts
+          an expression, after a word's first unquoted `=`, a value's own included, and after
+          each `:` that follows it
+          - A value that starts with `=`, or holds `==` or `:=`: `.a=$v` with `v='=ls'` is
+            `.a=/usr/bin/ls`, and `.x=$v` with `v='a:=ls'` is `.x=a:/usr/bin/ls`
+          - A value that holds `=` where the word holds another after it, which a `:` may
+            start: `x${v}:=ls` with `v='a=b'` is `xa=b:/usr/bin/ls`
+          - At a cost: `'.a='$v`, and `x${v}=ls` with `v='a=b'`, which zsh 5.9 left as they were
         - Spliced whole too, as `$q` in `q=.x#^b; gh api repos/o/r --jq $q`: `GLOB_SUBST` makes
           the value's word eligible for filename generation, and for the expansion of a `~` and
           of a leading `=`
+          - A `|` or a `<` too, though `_literal_assignments` splices no value that holds one
+          - And a `==` or a `:=`, as in `q='.a==ls'` and `q='.x=a:=ls'`
   - Operators can drop native `Bash(gh ... view|list *)` allow rules for the subcommands the hook
     reads
     - A native rule still approves `--jq '$ENV.GH_TOKEN'`, and only a native deny rule stops that

@@ -1537,7 +1537,7 @@ def _safe_loop_names(
     known_values: dict[str, list[str] | None],
 ) -> frozenset[str]:
     safe: dict[str, int] = {}
-    for segment in segments:
+    for segment in map(_binding_words, segments):
         if len(segment) < 3 or segment[0] not in WORD_LIST_HEADS or segment[2] != "in":
             continue
         name = _expand(segment[1], parts)
@@ -1613,12 +1613,12 @@ def _literal_assignments(
     to decide -- no `$(...)`, no nested `$var`, no glob, no brace -- so what it splits into
     is fixed and checkable.
 
-    Only an assignment that starts its segment is read, and only when it is the one binding of
-    its name that `_bindings` counts. Any other binding, wherever it stands, drops the name, so
-    an attacker cannot shadow a safe value with a later dangerous one: a second assignment, one
-    after `then` or `{`, a `for` header, a builtin such as `export` or `read`, or `$_`, which
-    every command binds. An append is not read either: `p+=x` adds to the value `p` had,
-    which this module never read.
+    Only an assignment that starts its segment is read, after any `do`, `then` or `{` in front
+    of it, `_binding_words`, and only when it is the one binding of its name that `_bindings`
+    counts. Any other binding, wherever it stands, drops the name, so an attacker cannot shadow
+    a safe value with a later dangerous one: a second assignment, one after `else` or `!`, a
+    `for` header, a builtin such as `export` or `read`, or `$_`, which every command binds. An
+    append is not read either: `p+=x` adds to the value `p` had, which this module never read.
 
     The split is on the shell's default IFS (space, tab, newline), which is what an
     unquoted expansion undergoes. That is an approximation -- a custom `IFS` would split
@@ -1628,7 +1628,7 @@ def _literal_assignments(
     """
     assigned: dict[str, list[str]] = {}
     for segment in segments:
-        for word in segment:
+        for word in _binding_words(segment):
             if not ASSIGNMENT.match(word):
                 break  # assignments come first in a segment; a non-assignment ends them
             name, _, value_token = word.partition("=")
@@ -2025,11 +2025,12 @@ def _literal_loop_values(
 
     Wider than `_safe_loop_names`: a glob or `$(ls)` list resolves here, to each path it can
     give `"$f"`, `PICKED`, but it is never a reason to exempt `"$f"` from the flag check.
-    A name is left out unless the loop is the one binding of it that `_bindings` counts, and
-    its list is resolvable: `for p in .; do p=~; ...` reads `~`.
+    A header is read where it starts its segment, after any `do`, `then` or `{` in front of it,
+    `_binding_words`. A name is left out unless the loop is the one binding of it that
+    `_bindings` counts, and its list is resolvable: `for p in .; do p=~; ...` reads `~`.
     """
     values: dict[str, list[str]] = {}
-    for segment in segments:
+    for segment in map(_binding_words, segments):
         if len(segment) < 3 or segment[0] not in WORD_LIST_HEADS or segment[2] != "in":
             continue
         name = _expand(segment[1], parts)
@@ -2425,11 +2426,12 @@ def _known_values(
     is the one bash stores, before any split: `q=' -o'` holds ` -o`, which `splice_vars` keeps as
     the one word `-o`.
 
-    Any other name ``bindings`` holds is unread: one bound twice, by an append, after `do`,
-    `then` or `{`, by a header inside a loop's body or one that binds the name second, by a
-    builtin, or by a glob or `$(ls)` list, which a planted file name decides, and which only the
-    path checks read, as its `PICKED` values, unless zsh alone globs it after a text no match
-    can make a flag. `$_` is always unread: each command sets it to its last word.
+    Each is read where it starts its segment, after any `do`, `then` or `{` in front of it,
+    `_binding_words`. Any other name ``bindings`` holds is unread: one bound twice, by an
+    append, after `else` or `!`, by a header that binds the name second, by a builtin, or by a
+    glob or `$(ls)` list, which a planted file name decides, and which only the path checks
+    read, as its `PICKED` values, unless zsh alone globs it after a text no match can make a
+    flag. `$_` is always unread: each command sets it to its last word.
 
     A name this command never binds is left out: the residual `_word_the_shell_decides`
     documents.
@@ -2438,7 +2440,7 @@ def _known_values(
     each name whose value the shell may not hold where a word uses it, `_unsettled_names`.
     """
     values: dict[str, list[str]] = {}
-    for segment in segments:
+    for segment in map(_binding_words, segments):
         if len(segment) >= 3 and segment[0] in WORD_LIST_HEADS and segment[2] == "in":
             name = _expand(segment[1], parts)
             flag_values = _loop_flag_values(segment[3:], parts) if name in loop_values else None
@@ -2472,6 +2474,42 @@ SUBSHELL_SEPARATORS = frozenset({"|", "|&", "&"})
 COMPOUND_OPENERS = frozenset({"{", "if", "while", "until"})
 COMPOUND_CLOSERS = frozenset({"}", "fi", "done"})
 
+# The words in front of a binding that start the body it runs in: a loop's, a branch's and a
+# group's. The shell runs the binding first in that body, whenever it runs the body. Only the 3
+# #178 names: a binding after `else`, `!` or `time`, or in a condition after `if`, `elif`,
+# `while` or `until`, stays unread
+BINDING_OPENERS = frozenset({"do", "then", "{"})
+
+# A redirection, in any shape `_classify_with` strips or marks before it splits the segments,
+# then one of `BINDING_OPENERS` on the same line. bash takes that word for no reserved word but a
+# program's name, with the binding after it as an argument, and zsh rejects it: bash 5.2.21 ran
+# `2>/dev/null { d=<s>; echo x >> "$d<dir>/f"` with `d` unset, and wrote `<dir>/f`, and zsh 5.9
+# reported a parse error. The stripping leaves the word first in its segment, where
+# `_binding_start` and `_body_end` read it as a body's opener, so the command is refused instead
+REDIRECTED_OPENER = re.compile(
+    r"(?<![^\s;|&(])(?:&|[0-9]*)(?:>>?|<)&?[ \t]*[^\s;|&()<>]+"
+    r"[ \t]+(?:\{|do|then)(?=[\s;|&)]|$)"
+)
+
+
+def _binding_start(segment: list[str]) -> int:
+    """The index of the first word past the `BINDING_OPENERS` in front of a segment's binding."""
+    index = 0
+    while index < len(segment) and segment[index] in BINDING_OPENERS:
+        index += 1
+    return index
+
+
+def _binding_words(segment: list[str]) -> list[str]:
+    """A segment's words from where an assignment or a `for` header in it may start (#178).
+
+    Past each `do`, `then` or `{` in front of it, `BINDING_OPENERS`, so that `for r in o/a o/b;
+    do for n in 1 2; do gh issue view $n -R $r; done; done` reads the inner header, as it reads
+    one a newline puts at the start of its segment. Where its value holds is
+    `_unsettled_names`'.
+    """
+    return segment[_binding_start(segment) :]
+
 
 def _names_used(words: list[str], parts: list[tuple[str, str]]) -> set[str]:
     """Each name these words expand: unquoted, double-quoted, or in a substitution's body.
@@ -2493,8 +2531,10 @@ def _names_used(words: list[str], parts: list[tuple[str, str]]) -> set[str]:
 def _first_bindings(segment: list[str], parts: list[tuple[str, str]]) -> list[str]:
     """The names this segment binds where `_known_values` reads a value.
 
-    Each assignment that starts the segment, or the name of the `for` header the segment is.
+    Each assignment that starts the segment, or the name of the `for` header the segment is,
+    after any `do`, `then` or `{` in front of them, `_binding_words`.
     """
+    segment = _binding_words(segment)
     if len(segment) >= 3 and segment[0] in WORD_LIST_HEADS and segment[2] == "in":
         return [_expand(segment[1], parts)]
     names = []
@@ -2570,10 +2610,12 @@ def _unsettled_names(
     where its binding:
 
     - comes before every segment that uses it, `_names_used`, its own included
-    - stands in no compound command, `_compound_structure`: its body may not run, and runs in a
-      subshell in a pipeline or behind `&`
+    - stands in no compound command, `_compound_structure`, or has every use in the body that
+      holds it, `_body_end`: the shell may skip a body, and runs one in a subshell in a pipeline
+      or behind `&`, but a use in it runs after the binding, in the same shell, as in
+      `if true; then n=1; gh api "repos/o/r/issues/$n"; fi` (#178)
     - follows a separator that runs it whatever came before, `SETTLING_SEPARATORS`: not `&&`,
-      `||` or a pipe
+      `||` or a pipe; or starts its body, after `do`, `then` or `{`, `BINDING_OPENERS`
     - runs in the shell itself, `SUBSHELL_SEPARATORS`: not in a pipeline, nor behind `&`, by
       the separator after its segment, or after the `done` of the loop it opens
     - is no `for` whose list may hold no word, which then runs no turn: one with a word that may
@@ -2600,24 +2642,63 @@ def _unsettled_names(
         index = bound[0]
         used = uses.get(name, [])
         first, last = (used[0], used[-1]) if used else (len(segments), -1)
-        header = segments[index]
+        start = _binding_start(segments[index])
+        header = segments[index][start:]
+        loop = header[0] in WORD_LIST_HEADS
         # The segment that ends what binds the name: the `done` of a loop, else its own
-        end = loop_ends.get(index) if header[0] in WORD_LIST_HEADS else index
+        end = loop_ends.get(index) if loop else index
         if end is None or first <= index or end in used:
             # zsh's short `for`, or one no `done` closes, ends where this module doesn't read,
             # and a use in its `done` is one before its first turn
             unsettled.add(name)
         elif last > end and (
-            depths[index] > 0
-            or separators[index][0] not in SETTLING_SEPARATORS
+            # A `{` in front of the binding opens the body that holds it, and a `do` or a `then`
+            # one this module may not count, as zsh's `repeat`
+            ((depths[index] > 0 or start > 0) and last > _body_end(segments, end + 1))
+            or (start == 0 and separators[index][0] not in SETTLING_SEPARATORS)
             or separators[end][1] in SUBSHELL_SEPARATORS
-            or (
-                header[0] in WORD_LIST_HEADS
-                and any(_may_give_no_word(word, parts) for word in header[3:])
-            )
+            or (loop and any(_may_give_no_word(word, parts) for word in header[3:]))
         ):
             unsettled.add(name)
     return unsettled
+
+
+def _body_end(segments: list[list[str]], position: int) -> int:
+    """The last segment of the body that holds the segment before ``position``.
+
+    The walk reads the structure words in front of each segment's command as
+    `_compound_structure` does, from ``position`` on: the body ends before the `}`, `fi` or
+    `done` that closes the compound around it, and before an `else` or an `elif` of its own,
+    which starts another branch. A `for` with no `do`, zsh's short `for`, ends it too, as this
+    module doesn't read where that loop ends.
+    """
+    level = 0
+    for index in range(position, len(segments)):
+        segment = segments[index]
+        word_index = 0
+        while word_index < len(segment):
+            word = segment[word_index]
+            if word in COMPOUND_CLOSERS:
+                level -= 1
+                if level < 0:
+                    return index - 1
+            elif word in ("else", "elif") and level == 0:
+                return index - 1
+            elif word in WORD_LIST_HEADS:
+                _, body = _header(segment, word_index)
+                following = segments[index + 1][:1] if index + 1 < len(segments) else []
+                if body is None and following != ["do"]:
+                    return index - 1
+                level += 1
+                if body is None:
+                    break
+                word_index = body
+            elif word in COMPOUND_OPENERS:
+                level += 1
+            elif word not in STRUCTURE:
+                break
+            word_index += 1
+    return len(segments) - 1
 
 
 def _may_give_no_word(token: str, parts: list[tuple[str, str]]) -> bool:
@@ -4070,10 +4151,10 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
       that only queries, since one can hold a mutation
     * headers are limited to ``Accept`` and the API version, since a header can override a
       method; ``--verbose`` is refused, since it prints the request, credentials included
-    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``;
-      and a filter that holds a value this module didn't read is refused, as
-      ``_check_gh_filter`` refuses it
+    * ``--jq`` gets the ``jq`` rule against reading the environment: gh's own jq has ``env``
     * an unknown flag, or a bundle such as ``-iX``, is refused rather than guessed at
+    * no word holds text this module didn't read, wherever it stands: what is read below is
+      the word as written
 
     ``unread`` says, word by word, whether gh gets text this module didn't read
     (``_unread_words``). None reads each word as written, as for a list ``_check_variants``
@@ -4086,6 +4167,15 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
 
     if unread is None:
         unread = [False] * len(args)
+    # A value this module didn't read is any text: in bash, `@path` in `-F "q=$q"`, which gh
+    # reads and sends, or `raphql` in the endpoint `"g$v"`, which makes it `graphql`. And zsh's
+    # `GLOB_SUBST` matches a value an unquoted expansion puts in as a pattern, which can give
+    # several words: beside files `+5m` and `-XDELETE`, `--cache 1h$v` with `v='x|+5m|-XDELETE'`
+    # is `--cache +5m -XDELETE`, for which gh 2.89.0 built a DELETE. So a filter, a field, a
+    # header, a flag's value and the endpoint alike.
+    for word, word_unread in zip(args, unread, strict=True):
+        if word_unread:
+            raise NotReadOnly(f"gh api given a word the shell rewrites: {word}")
     endpoints: list[str] = []
     fields: list[_GhField] = []
     methods: list[str] = []
@@ -4097,8 +4187,7 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
             value = attached or (args[index + 1] if index + 1 < len(args) else "")
             if not attached:
                 index += 1
-            # The word the value is: this one for `--field=K=V`, the next for `-f K=V`
-            fields.append(_GhField(name, value, index < len(args) and unread[index]))
+            fields.append(_GhField(name, value))
             # `-F key=@path` sends a local file, and `@-` stdin, as the parameter's value
             if name in ("-F", "--field") and value.partition("=")[2].startswith("@"):
                 raise NotReadOnly(f"gh api field read from a file: {value}")
@@ -4124,8 +4213,7 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
             if name in ("-H", "--header") and not GH_API_HEADERS.match(value):
                 raise NotReadOnly(f"gh api header outside Accept and the API version: {value}")
             if name in ("-q", "--jq"):
-                # The word the value is: this one for `--jq=F`, the next for `--jq F`
-                _check_gh_filter(value, rewritten=index < len(args) and unread[index])
+                _check_gh_filter(value, rewritten=False)
         elif arg in GH_API_BARE_FLAGS:
             pass
         elif arg.startswith("-"):
@@ -4157,15 +4245,10 @@ def _check_gh(args: list[str], unread: list[bool] | None = None) -> None:
 
 
 class _GhField(NamedTuple):
-    """A ``gh api`` field, as ``_check_gh`` reads it.
-
-    Its flag, ``key=value`` as gh reads it, and whether the shell puts a value this module
-    didn't read in it (``_unread_words``).
-    """
+    """A ``gh api`` field, as ``_check_gh`` reads it: its flag, and ``key=value`` as gh reads it."""
 
     flag: str
     text: str
-    unread: bool
 
 
 # What gh fills into the value of a `-F` field from the repository it stands in, the current
@@ -4193,17 +4276,16 @@ def _check_gh_graphql(fields: list[_GhField], methods: list[str]) -> None:
       which gh reads as the same key, nested
     * a ``-F`` document holds nothing gh fills in (``GH_FIELD_PLACEHOLDER``), and none is read
       from a file, which ``_check_gh`` refuses for every field
-    * no field holds a value this module didn't read: with ``-f query="$q"``, or
-      ``-f query="{ search(query: \"$q\") { issueCount } }"``, the shell's value can close the
-      string and add a mutation, and with ``-F "n=$n"``, a value ``@path`` reads the file
+    * no field holds a value this module didn't read, which ``_check_gh`` refuses in every
+      word: with ``-f query="$q"``, or ``-f query="{ search(query: \"$q\") { issueCount } }"``,
+      the shell's value can close the string and add a mutation, and with ``-F "n=$n"``, a value
+      ``@path`` reads the file
     """
     for method in methods:
         if method.upper() != "POST":
             raise NotReadOnly(f"gh api graphql method other than POST: {method}")
     documents = []
     for field in fields:
-        if field.unread:
-            raise NotReadOnly(f"gh api graphql field with a value the shell puts in: {field.text}")
         key, _, value = field.text.partition("=")
         if key == "query":
             if field.flag in ("-F", "--field") and GH_FIELD_PLACEHOLDER.search(value):
@@ -4764,16 +4846,25 @@ def _unread_words(
     operator of zsh's ``EXTENDED_GLOB`` unquoted, ``ZSH_GLOB_OPERATOR``, which a startup file
     can set: zsh may then pass the name of a file the word matches, as for ``{a}#^b``, any
     number of ``}`` and then anything but ``b``. A value an unquoted expansion puts in counts
-    too, ``_zsh_globs_a_value``, and so does a word of one spliced whole, as ``$q`` in
+    too, ``_zsh_globs_a_value``, where it spells such an operator, or the alternation or the
+    numeric range ``GLOB_SUBST`` alone matches, or an ``=`` that ``MAGIC_EQUAL_SUBST`` may read
+    as ``=cmd``, and so does a word of one spliced whole, as ``$q`` in
     ``q='query={a}#^b'; gh api graphql -f $q``: its token is the value's own word, which zsh's
     ``GLOB_SUBST`` makes eligible for filename generation and, as its manual reads, for the
-    expansion of a ``~`` and of a leading ``=``. A quoted splice's token is a placeholder.
+    expansion of a ``~`` and of a leading ``=``, and which counts a ``|`` or a ``<`` as a glued
+    value's does, though ``_literal_assignments`` splices no such value today, and a ``==`` or
+    a ``:=``, as in ``.a==ls`` and ``.x=a:=ls``, which zsh 5.9 made ``.a=/usr/bin/ls`` and
+    ``.x=a:/usr/bin/ls`` under ``MAGIC_EQUAL_SUBST``. A quoted splice's token is a placeholder.
     """
     unread = []
     for token, glob, from_splice in zip(tokens, live_globs, spliced, strict=True):
         if from_splice:
             unread.append(
-                ZSH_GLOB_OPERATOR.search(token) is not None or _carries_tilde_or_equals(token)
+                ZSH_GLOB_OPERATOR.search(token) is not None
+                or _carries_tilde_or_equals(token)
+                or "==" in token
+                or ":=" in token
+                or not ZSH_PATTERN_IN_A_VALUE.isdisjoint(token)
             )
             continue
         shapes = _word_shapes(token, parts, known_values)
@@ -4790,17 +4881,49 @@ def _unread_words(
     return unread
 
 
+# What zsh's `GLOB_SUBST` matches in a value with no other option, beside bash's wildcards and a
+# group's parentheses, which `_unclean_expansion` refuses: an alternation, as in `x|y`, and a
+# numeric range, as in `<->`.
+ZSH_PATTERN_IN_A_VALUE = frozenset("|<")
+
+
 def _zsh_globs_a_value(token: str, known_values: dict[str, list[str] | None]) -> bool:
-    """Whether an unquoted expansion in ``token`` puts in a value that spells a zsh operator.
+    """Whether an unquoted expansion in ``token`` puts in a value that spells a zsh pattern.
 
     zsh's ``GLOB_SUBST`` matches such a value as a pattern, as bash matches its own wildcards,
-    which ``_unclean_expansion`` refuses: with ``EXTENDED_GLOB`` too, zsh may pass a file's
-    name for ``x$q`` with ``q='#^b'``. Any ``~`` counts, since the text in front of the use decides
+    which ``_unclean_expansion`` refuses, and may pass the name of a file it matches: with
+    ``EXTENDED_GLOB`` too, for ``x$q`` with ``q='#^b'``, and alone, for ``'.'$q`` with
+    ``q='"x|env|y"'`` (``ZSH_PATTERN_IN_A_VALUE``). zsh splits a pattern at each ``/`` before it
+    matches, and its manual gives ``x|y`` the lowest precedence, so the alternation splits the
+    path component that holds it, its quoted text included: ``."x``, ``env`` or ``y"``, as zsh
+    5.9 gave beside a file ``env``. Any ``~`` counts, since the text in front of the use decides
     whether it starts the word. A name whose values this module didn't read is unread already.
+
+    So does a value where ``MAGIC_EQUAL_SUBST``, which a startup file can set, may read an
+    ``=cmd``: zsh expands one that starts an expression, after a word's first unquoted ``=``, a
+    value's own included, and after each ``:`` that follows it. On zsh 5.9, a value that starts
+    with ``=`` or holds ``==`` or ``:=``, as ``.a=$v`` with ``v='=ls'``, ``x$v`` with
+    ``v='a==ls'`` and ``.x=$v`` with ``v='a:=ls'``, which were ``.a=/usr/bin/ls``,
+    ``xa=/usr/bin/ls`` and ``.x=a:/usr/bin/ls``; and one that holds ``=`` where the word holds
+    another after it, which a ``:`` may start, as ``x$v=ls`` with ``v='a='``, and ``x$v=ls`` and
+    ``x${v}:=ls`` with ``v='a=b:'`` and ``v='a=b'``, which were ``xa=/usr/bin/ls`` and
+    ``xa=b:/usr/bin/ls``. At a cost: ``'.a='$v``, the quoted ``=`` starting no expression, and
+    ``x${v}=ls`` with ``v='a=b'``, with no ``:`` before the second ``=``, which zsh 5.9 left as
+    they were.
     """
+    unquoted = PLACEHOLDER.sub("", token)
     return any(
-        any(ZSH_GLOB_OPERATOR.search(value) or "~" in value for value in values)
-        for match in UNQUOTED_EXPANSION.finditer(PLACEHOLDER.sub("", token))
+        any(
+            ZSH_GLOB_OPERATOR.search(value)
+            or "~" in value
+            or not ZSH_PATTERN_IN_A_VALUE.isdisjoint(value)
+            or value.startswith("=")
+            or "==" in value
+            or ":=" in value
+            or ("=" in value and "=" in unquoted[match.end() :])
+            for value in values
+        )
+        for match in UNQUOTED_EXPANSION.finditer(unquoted)
         if (values := known_values.get(match.group(1)))
     )
 
@@ -7898,7 +8021,10 @@ class _ShellState:
     only the path checks read them. ``globbed`` holds the value of each assignment that holds a
     wildcard, `_wildcard_assignments`, and the `PICKED` values of each loop wherever its header
     stands, `_wildcard_loop_values`, this command's and those around it, which only the
-    credential check reads, `_credential_values`.
+    credential check reads, `_credential_values`. ``safe`` holds the names a `for` loop over
+    literal words binds, none starting with `-`, `_safe_loop_names`, where they hold their
+    values, so that `for n in 72 69; do echo "$(gh issue view $n)"; done` is read once for
+    each value in the substitution's body too (#178).
     """
 
     __slots__ = (
@@ -7908,6 +8034,7 @@ class _ShellState:
         "globbed",
         "picked",
         "run_bases",
+        "safe",
         "shell_bases",
         "values",
     )
@@ -7923,6 +8050,7 @@ class _ShellState:
         backgrounds: bool = False,
         picked: dict[str, list[str]] | None = None,
         globbed: dict[str, list[str]] | None = None,
+        safe: frozenset[str] = frozenset(),
     ) -> None:
         self.bases = bases
         self.shell_bases = shell_bases
@@ -7932,6 +8060,7 @@ class _ShellState:
         self.backgrounds = backgrounds
         self.picked = picked or {}
         self.globbed = globbed or {}
+        self.safe = safe
 
 
 def _credential_values(state: _ShellState) -> dict[str, list[str] | None]:
@@ -10643,6 +10772,11 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     settings = _settings_permissions()
     roots = _read_roots(settings)
 
+    # A body's opener after a redirection is a program's name to bash, which the stripping below
+    # would leave first in its segment, the opener the readers take it for (#178)
+    if REDIRECTED_OPENER.search(reduced):
+        raise NotReadOnly("a `{`, `do` or `then` after a redirection, which bash runs as a program")
+
     # Normalize stream discards before tokenization, then the two redirections that are
     # reads or contained writes. Everything `_segments` still meets after this is a `>` at
     # a path this module could not account for, which is the one it has to refuse.
@@ -10759,8 +10893,12 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     # and the body that uses it are separate segments, and `_strip_structure` discards the
     # header. A bare `"$name"` of one of these is exempt from the flag check inside
     # `_check_command`; nothing else is. An unsettled name is none: where a word uses it, it holds
-    # a value no header spells.
-    safe_names = _safe_loop_names(segments, parts, bindings, known_values) - unsettled
+    # a value no header spells. Those of the command around this one too, for a name this one
+    # doesn't bind, as for `picked` below: that one counts a use in a body, so each is settled
+    # there, and `known_values` holds its values from there too (#178)
+    safe_names = (_safe_loop_names(segments, parts, bindings, known_values) - unsettled) | {
+        name for name in (inherited.safe if inherited else ()) if name not in own_bindings
+    }
 
     # The paths a glob or `$(ls)` list gives a name, its own, and those of the command around it
     # for a name this one doesn't bind: that one counts a use in a body, so each is settled there
@@ -10795,6 +10933,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
         run_bases=run_bases,
         picked=picked,
         globbed=globbed,
+        safe=safe_names,
     )
 
     # The links an `ln` here makes, which every path below is resolved through as if they were
@@ -10838,6 +10977,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
         run_bases=run_bases,
         picked=picked,
         globbed=globbed,
+        safe=safe_names,
     )
     for kind, value in parts:
         if kind in RUNS_A_COMMAND:
