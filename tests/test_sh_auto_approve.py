@@ -6057,13 +6057,16 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         `=ls` (#61). It does the same in an assignment's value, at its start or after a `:`, both
         of which a quoted part or an expansion can supply, and with `magic_equal_subst` in any
         word with a `=`. Refused outright, as zsh's other expansions are. zsh 5.9 read
-        `/usr/bin/ls` for each, as `DifferentialAgainstZsh` checks."""
+        `/usr/bin/ls` for each, as `DifferentialAgainstZsh` checks. An empty quote in front of
+        the `=` is gone by the time zsh reads it, so `""=ls` is the path of `ls` too (#229)."""
         for command in (
             "cat '=ls'",
             "grep -c x \\=ls AGENTS.md",
             "wc -l < '=ls'",
             "head -c 4 AGENTS.md",
             "test a = b",  # a `=` on its own
+            'echo ""=',  # one too, once the quote is gone
+            'cat a""=ls',
             "x=a=b; echo $x",
             "x=a'b'=c; echo $x",
             "x=a:'='ls; echo $x",
@@ -6087,6 +6090,10 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             "x=a':'=ls; echo $x",
             "p=; x=$p=ls; cat $x",
             "grep --file==ls AGENTS.md",
+            'cat ""=ls',
+            "cat ''=ls",
+            'cat """"=ls',
+            'wc -l < ""=ls',
         ):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
@@ -9157,6 +9164,47 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
         with a_project_with_tilde_traps():
             self.assert_allowed("cat '~/q/README.md'", "the control")
             self.assert_refused('cat ~"/q/README.md"')
+
+    def test_an_empty_quote_in_front_of_a_tilde(self):
+        """zsh reads a `~` once the word's quotes are gone, so one with only empty quotes in front
+        of it is where it would be without them, and bash keeps it: zsh 5.9 printed a fake key for
+        `cat ""~/.ssh/id_rsa`, `cat ''~/.ssh/id_rsa` and `wc -c ""~/.ssh/*`, and searched the home
+        directory for `grep -r x ""~`, where bash 5.2 read `~` in the working directory (#229).
+        Each reading is read, as for `~"/x"`: one that both shells place in the project is
+        approved. The `a:` link makes `a:<home>` the home directory, so `f` holds the path of the
+        key to zsh."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "cat '~/q/README.md'",
+                'cat ""~/a/b/proj/README.md',  # the project's, and a file of its `~` to bash
+                'cat a""~/q/README.md',  # neither expands it: the directory `a~`
+                "grep -h --file='~/q/README.md' README.md",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                'cat ""~/.ssh/id_rsa',
+                "cat ''~/.ssh/id_rsa",
+                'cat """"~/.ssh/id_rsa',
+                'head -c 3 ""~/.ssh/id_rsa',
+                'wc -c ""~/.ssh/*',
+                'ls ""~/.ssh',
+                'cat ""~root/.ssh/id_rsa',
+                'for f in ""~/.ssh; do cat $f/id_rsa; done',  # `main` left it to a `cat` rule
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+            for command in (
+                'cat ""~/q/README.md',  # the home directory's `q`, which isn't there
+                'grep -rh PRIVATE ""~',
+                'grep -rh PRIVATE ""~/.',
+                'q=""~/a/b/proj/README.md; cat "$q"',  # stored differently, not read
+                'f=a:""~/.ssh/id_rsa; cat "$f"',
+                # `magic_equal_subst`, which a startup file can set, expands it after the `=`
+                'grep -h --file=""~/q/README.md README.md',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused(command)
 
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
@@ -14107,6 +14155,9 @@ class DifferentialAgainstZsh(unittest.TestCase):
         "wc -c <=ls",
         "x==ls; wc -c $x",
         "p=; x=$p=ls; wc -c $x",
+        # #229: an empty quote is gone by the time zsh reads the `=`
+        'wc -c ""=ls',
+        "wc -c ''=ls",
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14114,6 +14165,27 @@ class DifferentialAgainstZsh(unittest.TestCase):
             with self.subTest(command=command), scratch_tree() as root:
                 read = run_in_zsh(command, root).stdout
                 self.assertTrue(read.strip(), "zsh read no command's file: a dead case")
+                self.assertEqual("", run_in_bash(command, root).stdout, "bash read a file")
+                self.assertFalse(hook.is_read_only(command), f"approved {command!r}")
+
+    # #229: zsh reads a `~` once the word's quotes are gone, so it reads `""~/f` in the home
+    # directory, `HOME` in the scratch tree, and bash reads `~/f` in the working directory, which
+    # the tree doesn't hold. Each with the options a startup file sets for it, which the hook
+    # doesn't see
+    TILDE_READS = (
+        ("", 'wc -c ""~/f'),
+        ("", "wc -c ''~/f"),
+        ("", 'q=""~/f; wc -c "$q"'),
+        ("", 'for d in ""~; do wc -c $d/f; done'),
+        ("setopt magic_equal_subst", 'grep -c --file=""~/f f'),
+    )
+
+    def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):
+        for options, command in self.TILDE_READS:
+            with self.subTest(command=command), scratch_tree() as root:
+                (Path(root) / "f").write_text("in the home directory\n")
+                read = run_in_zsh(f"{options}; {command}" if options else command, root).stdout
+                self.assertTrue(read.strip(), "zsh read nothing: a dead case")
                 self.assertEqual("", run_in_bash(command, root).stdout, "bash read a file")
                 self.assertFalse(hook.is_read_only(command), f"approved {command!r}")
 

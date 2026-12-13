@@ -217,9 +217,14 @@ insists on its own filename, symlink to this file rather than copying it.
   - When only one shell expands a construct (zsh's `${(e)x}`, `$~x`, glob qualifiers, `=(...)`,
     `echo` escapes without `-e`), refuse it wherever it is spelled.
     - Except a tilde, which the hook reads as each shell expands it (`_tilde_readings`): zsh's
-      `~"/x"`, and bash's `x=~/y` in an argument
+      `~"/x"` and `""~/x`, and bash's `x=~/y` in an argument
       - A word is approved only where every reading is, and Layer B reads each of them
       - A value the two shells store differently, as `x=~"/y"`, is not read
+      - zsh reads a `~`, and an `=cmd`, once the word's quotes are gone, so an empty quote in
+        front of either is none to zsh, and keeps it to bash (#229)
+        - zsh 5.9 printed a fake key for `cat ""~/.ssh/id_rsa`, and the size of `/usr/bin/ls`
+          for `cat ""=ls | wc -c`
+        - Not with `SH_FILE_EXPANSION`, which a startup file can set: zsh 5.9 then kept both
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
   - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or

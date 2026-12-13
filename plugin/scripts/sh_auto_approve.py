@@ -1929,6 +1929,12 @@ def _tilde_reading(
     `~"/x"` and `a':'~/x` as they are spelled. zsh expands wherever the `~` itself is unquoted, the
     prefix running to the next `/` or `:` however quoted: `~"/x"` is its home directory's `x`.
 
+    They differ on an empty quote too. bash looks for a tilde in the word as written, so an empty
+    quote in front of the `~` keeps it. zsh looks once the quotes are gone, unless a startup file
+    sets `SH_FILE_EXPANSION`, so a `~` with only empty quotes in front of it is where it would be
+    without them: zsh 5.9 read `""~/x` and `''~/x` as the home directory's `x`, where bash 5.2
+    read `~/x` in the working directory (#229).
+
     With ``marked``, each glob character a quote holds is marked as `_glob_word` marks it.
     """
     starts = {0}
@@ -1938,6 +1944,9 @@ def _tilde_reading(
     index = 0
     while index < len(elements):
         char, quoted = elements[index]
+        if index in starts and not char and not bash:
+            # An empty quote, which zsh has removed by the time it reads the tilde
+            starts.add(index + 1)
         if index in starts and char == "~" and not quoted:
             delimiters = "/:" if value_from is not None and index >= value_from else "/"
             end = index + 1
@@ -10376,9 +10385,16 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
     read as an assignment is, as `--file==ls` is. A quoted part or an expansion can supply the
     `:`, or nothing at all: `x=a':'=ls` and `p=; x=$p=ls` each expand. A `=` on its own, as in
     `test a = b`, is left as it is. ``token`` is a reduced word, so a quoted `=` is in ``parts``,
-    and expands nothing.
+    and expands nothing. An empty quote in front of the `=` is gone when zsh reads it, as
+    `_tilde_reading` says for a `~`: zsh 5.9 made `""=ls` and `''=ls` the path of `ls` (#229).
     """
-    if token.startswith("=") and len(token) > 1:
+    start = 0
+    while (quote := PLACEHOLDER.match(token, start)) is not None:
+        kind, value = parts[int(quote.group(1))]
+        if value or kind in RUNS_A_COMMAND:
+            break
+        start = quote.end()
+    if token.startswith("=", start) and len(token) > start + 1:
         return True
     _, equals, value = token.partition("=")
     if not equals:
