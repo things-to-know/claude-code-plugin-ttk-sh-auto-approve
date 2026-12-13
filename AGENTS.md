@@ -266,6 +266,11 @@ insists on its own filename, symlink to this file rather than copying it.
           - A name a glob or `$(ls)` list picks is a file's, which isn't empty
           - At a cost: `n=$(wc -l < f); echo $n=lines` is refused
         - A name the command doesn't set is left to the readers, which can't resolve it
+  - A carriage return outside quotes, `<CR>` here, is refused outright, under any rule: bash
+    and zsh end no word there, and `shlex` did, so the hook read `<CR>d=<s>` as an assignment,
+    where both shells ran a program of that name and left `d` unset (#227)
+    - A quoted one stays approved, as in `grep -c '<CR>' f`
+    - At a cost: a harmless one too, as in `<CR>cat README.md`, which runs no program
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
   - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or

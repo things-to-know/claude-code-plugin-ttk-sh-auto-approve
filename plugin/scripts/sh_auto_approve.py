@@ -10860,6 +10860,13 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
 
     reduced, parts = _scan(command)
 
+    # bash and zsh end a word at a space, a tab or a newline, and `shlex` at a carriage return
+    # too: `<CR>d=src` is a program's name to both shells, which leaves `d` unset, and an
+    # assignment to the readers (#227). A quoted one is in its quote's placeholder here, and a
+    # substitution's body is read on its own.
+    if "\r" in reduced:
+        raise NotReadOnly("a carriage return outside quotes, where no shell ends a word")
+
     # `/dev/tcp/host/port` opens a socket with no program involved, so it is refused
     # wherever it appears -- as an operand, behind `<`, and inside a quoted word -- rather
     # than left to a per-program validator that would never see it.
