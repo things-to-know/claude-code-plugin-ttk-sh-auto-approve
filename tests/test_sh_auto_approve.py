@@ -5006,8 +5006,9 @@ class CurlStopsAtTheListedSites(Verdicts, unittest.TestCase):
 class RefusesShellSyntaxTheLexerMisreads(Verdicts, unittest.TestCase):
     """Where `shlex` and bash disagree, and bash runs the tail.
 
-    Not variations on one bug: the causes are `shlex.commenters`, newline-as-whitespace,
-    punctuation-run gluing, and a segment that is skipped instead of refused.
+    Not variations on one bug: the causes are `shlex.commenters`, newline-as-whitespace, a
+    carriage return as whitespace, punctuation-run gluing, and a segment that is skipped instead
+    of refused.
     """
 
     def test_a_hash_inside_a_word_does_not_start_a_comment(self):
@@ -5071,6 +5072,55 @@ class RefusesShellSyntaxTheLexerMisreads(Verdicts, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assert_refused(command, "runs no body, but zsh's argv=a sets a parameter")
+
+    def test_a_carriage_return_outside_quotes(self):
+        """`shlex` ends a word at a carriage return, `<CR>` below, and bash and zsh don't:
+        `<CR>d=<s>` is a program named `^Md=<s>` to both, which runs nowhere and leaves `d`
+        unset, and was an assignment to the hook (#227). With `d` unset, bash 5.2.21 and zsh 5.9
+        wrote out of the scratchpad on the review's rows, and read the home directory. Refused
+        outright wherever one stands outside quotes, in a substitution's body too, beside the
+        same commands with none and a quoted one. At a cost: a harmless one too, as in
+        `<CR>cat README.md`, which runs no program."""
+        cr = "\r"
+        with a_project_below_home():
+            home = os.environ["HOME"]
+            scratch = Path(home) / "scratch"
+            scratch.mkdir()
+            write = f'echo PWNED >> "$d{home}/target/rc"'
+            with with_scratchpad_dir(str(scratch)):
+                for command in (
+                    f"d={scratch}; {write}",
+                    'd=./src; grep -r PRIVATE "$d"',
+                    "d=./src; cd $d && grep -rl PRIVATE .",
+                    f"grep -c '{cr}' README.md",
+                    f'echo "x{cr}"',
+                    f'echo "$(cat README.md){cr}"',
+                    f"echo x\\{cr}",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the control: none outside quotes")
+                for command in (
+                    f"{cr}d={scratch}; {write}",
+                    f'{cr}d=.; grep -r PRIVATE "$d{home}"',
+                    f"{cr}d=./src; cd $d && grep -rl PRIVATE .",
+                    f"true; {cr}d={scratch}; {write}",
+                    f"true\n{cr}d=./src; cd $d && grep -rl PRIVATE .",
+                    # The words that open a body, which the readers may take one for
+                    f"{cr}{{ d={scratch}; {write}",
+                    f"{cr}do d={scratch}; {write}",
+                    f"{cr}then d={scratch}; {write}",
+                    f"true; {cr}{{ d=./src; cd $d && grep -rl PRIVATE .",
+                    # Within a word, and in a substitution's body
+                    f"wc -l README.md{cr}src/lib/x.txt",
+                    f'echo "$({cr}d=./src; cd $d && grep -rl PRIVATE .)"',
+                    f"echo $(cat README.md{cr})",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_refused_outright(command, "no shell ends a word there")
+            # At a cost: no program runs here, and none binds a name
+            self.assert_allowed("cat README.md", "the control")
+            self.assert_refused_outright(f"{cr}cat README.md")
+            self.assert_refused_outright(f"x=1{cr}; cat README.md")
 
     def test_a_reserved_word_in_a_for_header_starts_its_body_under_zsh(self):
         """zsh's SHORT_LOOPS, on by default, ends a header's names at any reserved word after
