@@ -9217,9 +9217,11 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
         one the readers can't resolve. So are zsh's `$=v`, `$^v`, `${=v}`, `${^v}` and `${v[1]}`,
         which are uses of `v` all the same: with `v=`, zsh 5.9 read the home directory's `notes`
         for each of them followed by `~/notes`, and `$=v` splits `v='a '` in double quotes too
-        (#234). And an operator in the braces, which can leave nothing: zsh 5.9 read the same for
-        `v=; cat ${v:-}~/notes`, `v=a; cat ${v#a}~/notes` and `v=; cat ${v:-""}~/notes`. A default
-        gives the value or the word, so `v=a; echo ${v:-x}~` prints `a~`."""
+        (#234), as it did for `${=~v}`, `$=~v` and `${^~v}`, whose `~` flag behind another
+        `ZSH_GLOB_SUBST` lets through. And an operator in the braces, which can leave nothing:
+        zsh 5.9 read the same for `v=; cat ${v:-}~/notes`, `v=a; cat ${v#a}~/notes` and
+        `v=; cat ${v:-""}~/notes`. A default gives the value or the word, so `v=a; echo ${v:-x}~`
+        prints `a~`."""
         with a_project_with_tilde_traps():
             for command in (
                 "v=a; cat $v~/q/README.md",
@@ -9231,6 +9233,7 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 "v=; echo $v=",  # an `=` on its own
                 "for n in a b; do echo $n=1; done",
                 "v=a; echo $=v~",  # a value that can't be empty, with zsh's flag
+                "v=a; echo ${=~v}~",
                 "for v in a b; do echo ${=v}~; done",
                 "v=; echo x${v[1]}~",
                 'v=; echo "${v[1]}~"',
@@ -9266,6 +9269,12 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 "v=; cat $=v=ls",
                 "v=; cat ${v[1]}~/q/README.md",
                 "v=a; cat ${v[2]}~/q/README.md",
+                # zsh's `~` flag behind another, which `ZSH_GLOB_SUBST` doesn't refuse
+                "v=; cat ${=~v}~/q/README.md",
+                "v=; cat $=~v~/q/README.md",
+                "v=; cat ${^~v}~/q/README.md",
+                "v=; grep -r PRIVATE ${=~v}~",
+                "v=; cat ${=~v}=ls",
                 # An operator in braces, which can leave nothing
                 "v=; cat ${v:-}~/q/README.md",
                 "v=; cat ${v-}~/q/README.md",
@@ -14366,6 +14375,8 @@ class DifferentialAgainstZsh(unittest.TestCase):
         ("setopt sh_word_split", "v='a '; cat $v~/f"),  # wc would print a total
         # Or a use of one with zsh's flags, or a subscript in braces
         ("", "v=; wc -c $=v~/f"),
+        ("", "v=; wc -c ${=~v}~/f"),
+        ("", "v=; wc -c $=~v~/f"),
         ("", "v=; wc -c ${^v}~/f"),
         ("", "v=; wc -c ${v[1]}~/f"),
         ("", "v=; wc -c ${v:-}~/f"),

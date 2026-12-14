@@ -234,6 +234,8 @@ insists on its own filename, symlink to this file rather than copying it.
           - One ending with a blank where an unquoted use splits it, under `SH_WORD_SPLIT`
         - And a use the readers can't resolve: zsh's `=` and `^` flags, as `$=v`, and a subscript
           in braces, as `${v[1]}` (#234)
+          - And the `~` flag behind either, as `${=~v}`, which `ZSH_GLOB_SUBST` refuses only alone
+            or first
           - And an operator in braces, as `${v:-}` and `${v#a}` with `v=a`:
             - The defaults `:-` and `-` give the value or the word
             - The alternates `:+` and `+` give the word or nothing

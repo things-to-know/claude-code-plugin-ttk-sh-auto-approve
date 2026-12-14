@@ -10409,13 +10409,14 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
 
 
 # A name's use, as zsh reads it, for `_value_leaves_a_zsh_start`: `${name}` and `$name`, each
-# with zsh's `=` and `^` flags in front of the name, and `${name[...]}`, then the `}`, or none
-# where an operator follows, as in `${name:-x}`; then zsh's nested substitution, a `${` with an
-# expansion in place of the name, as in `${${v}}`, or a command's output, which ends the text;
-# then any other `$` form, as `TEXT_EXPANSION` takes it, `${$}` included
+# with zsh's `=`, `^` and `~` flags in front of the name, `ZSH_GLOB_SUBST` refusing the `~` alone
+# or first, and `${name[...]}`, then the `}`, or none where an operator follows, as in
+# `${name:-x}`; then zsh's nested substitution, a `${` with an expansion in place of the name, as
+# in `${${v}}`, or a command's output, which ends the text; then any other `$` form, as
+# `TEXT_EXPANSION` takes it, `${$}` included
 ZSH_NAME_USE = re.compile(
-    r"\$(?:\{([=^]*)([A-Za-z_][A-Za-z0-9_]*)(\[[^]{}]*\])?(\}?)"
-    r"|([=^]*)([A-Za-z_][A-Za-z0-9_]*)|(\{[=^#+]*)(?=\$(?!\})|\Z)|\{[^}]*\}|.?)"
+    r"\$(?:\{([=^~]*)([A-Za-z_][A-Za-z0-9_]*)(\[[^]{}]*\])?(\}?)"
+    r"|([=^~]*)([A-Za-z_][A-Za-z0-9_]*)|(\{[=^#+~]*)(?=\$(?!\})|\Z)|\{[^}]*\}|.?)"
 )
 
 # What zsh reads after an unbraced name, where bash reads text: a subscript, and a modifier, the
@@ -10505,11 +10506,12 @@ def _value_leaves_a_zsh_start(
     the readers can't resolve: `$=v`, `$^v`, `${=v}` and `${^v}` are uses of `v`, the `=`
     splitting the value even in double quotes, and `${v[1]}` one that may be empty, or any one
     character of the value. With `v=`, zsh 5.9 read the home directory's `x` for each of
-    `$=v~/x`, `$^v~/x` and `${v[1]}~/x` (#234). An operator in the braces can leave nothing too:
-    zsh 5.9 read the same for `${v:-}~/x`, and for `${v#a}~/x` with `v=a`. `_operator_results`
-    reads the defaults and the alternates, `:-`, `-`, `:+` and `+`, and any other operator may
-    give nothing. Past a quote or a command's output in the braces this doesn't find their end,
-    so any `~` or `=` after them counts, as for `${v:-""}~/x`.
+    `$=v~/x`, `$^v~/x` and `${v[1]}~/x` (#234), and for `${=~v}~/x`, `$=~v~/x` and `${^~v}~/x`,
+    whose `~` flag `ZSH_GLOB_SUBST` refuses only alone or first. An operator in the braces can
+    leave nothing too: zsh 5.9 read the same for `${v:-}~/x`, and for `${v#a}~/x` with `v=a`.
+    `_operator_results` reads the defaults and the alternates, `:-`, `-`, `:+` and `+`, and any
+    other operator may give nothing. Past a quote or a command's output in the braces this
+    doesn't find their end, so any `~` or `=` after them counts, as for `${v:-""}~/x`.
 
     zsh applies a subscript or a modifier after an unbraced name too, `ZSH_UNBRACED_SUFFIX`, in
     double quotes as well, and bash reads it as text: with `v=`, zsh 5.9 read the home
