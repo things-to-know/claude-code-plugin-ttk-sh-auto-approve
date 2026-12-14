@@ -10410,11 +10410,12 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
 
 # A name's use, as zsh reads it, for `_value_leaves_a_zsh_start`: `${name}` and `$name`, each
 # with zsh's `=` and `^` flags in front of the name, and `${name[...]}`, then the `}`, or none
-# where an operator follows, as in `${name:-x}`; then any other `$` form, as `TEXT_EXPANSION`
-# takes it
+# where an operator follows, as in `${name:-x}`; then zsh's nested substitution, a `${` with an
+# expansion in place of the name, as in `${${v}}`, or a command's output, which ends the text;
+# then any other `$` form, as `TEXT_EXPANSION` takes it, `${$}` included
 ZSH_NAME_USE = re.compile(
     r"\$(?:\{([=^]*)([A-Za-z_][A-Za-z0-9_]*)(\[[^]{}]*\])?(\}?)"
-    r"|([=^]*)([A-Za-z_][A-Za-z0-9_]*)|\{[^}]*\}|.?)"
+    r"|([=^]*)([A-Za-z_][A-Za-z0-9_]*)|(\{[=^#+]*)(?=\$(?!\})|\Z)|\{[^}]*\}|.?)"
 )
 
 # What zsh reads after an unbraced name, where bash reads text: a subscript, and a modifier, the
@@ -10516,6 +10517,11 @@ def _value_leaves_a_zsh_start(
     hard to find, as in `$v:s/a//`, so any `~` or `=` after either counts, as after an operator
     whose end isn't found.
 
+    zsh's nested substitution, as `${${v}}`, uses a value as well, which bash refuses as a bad
+    substitution: with `v=`, zsh 5.9 read the home directory's `notes` for `${${v}}~/notes`, and
+    for `${${v#a}}~/notes` with `v=a`. It is read as a value no reader resolved, whatever it
+    holds, and past a quote or a command's output its end isn't found, as an operator's.
+
     ``values`` holds each name the command binds, with its values, or `_unread_start_values`
     where no reader resolved them: a copy, as `w=$v`, may be empty, as can a command's output,
     as `v=$(true)`, and one in the word, as `$(true)~/x`. With `v=`, zsh 5.9 read the home
@@ -10549,6 +10555,14 @@ def _value_leaves_a_zsh_start(
                     flags, operands[len(pieces)], index = flags + "%", chunk[index : end - 1], end
             elif match.group(6) is not None and ZSH_UNBRACED_SUFFIX.match(chunk, index):
                 flags += "?"  # whose end this doesn't find: its text stays in the pieces after
+            elif match.group(7) is not None:
+                end = _braces_end(chunk, index)
+                if end is None:
+                    flags, index = "?", len(chunk)
+                else:
+                    index = end
+                pieces.append(("", quoted, UNREAD_USE, flags))
+                continue
             pieces.append(("", quoted, match.group(2) or match.group(6) or "", flags))
         pieces.extend((char, quoted, None, "") for char in chunk[index:])
 

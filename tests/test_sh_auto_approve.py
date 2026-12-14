@@ -9355,6 +9355,29 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
 
+    def test_a_nested_substitution_in_front_of_a_tilde(self):
+        """zsh expands a `${...}` or a `$(...)` in place of a name, as in `${${v}}`, where bash
+        stops with `bad substitution`, and the readers can't resolve it: with `v=`, zsh 5.9 read
+        the home directory's `notes` for `${${v}}~/notes`, and for `${${v#a}}~/notes` with
+        `v=a`. Read as a value no reader resolves, whatever name it holds. `${$}` is the shell's
+        process ID to both."""
+        with a_project_with_tilde_traps():
+            for command in ("echo ${$}~", "v=a; echo ${${v}}x"):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; cat ${${v}}~/q/README.md",
+                "v=a; cat ${${v#a}}~/q/README.md",
+                'v=a; cat "${${v#a}}"~/q/README.md',
+                "v=; grep -r PRIVATE ${${v}}~",
+                "v=; cat ${${v}}=ls",
+                "cat ${$(true)}~/q/README.md",
+                'cat "${$(true)}"~/q/README.md',
+                "cat ${${u}}~/q/README.md",  # a name the command doesn't set
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
             self.assert_allowed('f=~/a/b/proj/README.md; cat "$f"', "the control")
@@ -14358,6 +14381,9 @@ class DifferentialAgainstZsh(unittest.TestCase):
         ("", "v=$(true); wc -c $v~/f"),
         ("", "wc -c $(true)~/f"),
         ("", 'wc -c "$(true)"~/f'),
+        # Or zsh's nested substitution
+        ("", "v=; wc -c ${${v}}~/f"),
+        ("", "v=a; wc -c ${${v#a}}~/f"),
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):

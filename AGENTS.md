@@ -247,6 +247,7 @@ insists on its own filename, symlink to this file rather than copying it.
         - And a value no reader resolves, as a copy in `w=$v` or a command's output in
           `v=$(true)`, read as one that may be empty or end with a blank or a `:` (#237)
           - And a command's output in the word, as `$(true)~/x`
+          - And zsh's nested substitution, as `${${v}}`, whatever name it holds
           - And a name zsh's short `for` binds, as in `for v in '' a; cat $v~/x`
           - A name a glob or `$(ls)` list picks is a file's, which isn't empty
           - At a cost: `n=$(wc -l < f); echo $n=lines` is refused
