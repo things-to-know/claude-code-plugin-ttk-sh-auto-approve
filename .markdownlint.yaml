@@ -8,3 +8,7 @@ MD013:
   tables: false
   # Fenced blocks are exempt by convention
   code_blocks: false
+
+# A space at one end of a code span is the value it shows, as the path ` <dir>` that git reads
+# from `gitdir:  <dir>`: CommonMark strips a space only where both ends hold one
+MD038: false
