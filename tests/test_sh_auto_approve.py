@@ -9413,6 +9413,47 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
 
+    def test_braces_with_no_name(self):
+        """zsh's `${:-word}` names no parameter and gives the word, and `${:+word}` gives nothing,
+        which bash rejects as a bad substitution: zsh 5.9 printed the fake key for
+        `cat ${:-~/.ssh/id_rsa}` and `cat ${:-~/.ssh}/id_rsa`, and the bytes of `/usr/bin/ls` for
+        `cat ${:-=ls}` and `cat ${:+x}=ls`, where bash 5.2 printed only its error. Refused wherever
+        it is spelled, behind zsh's `=`, `^` and `~` flags, and with a quoted name or a command's
+        output, which zsh takes for none where it's empty, at a cost: `echo ${:-x}` prints `x` in
+        zsh. `${#:-x}` is a number in both shells, `$#` with a default to bash."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "echo ${v:-x}",
+                'echo "${v:+}"',
+                "echo ${#:-abc}",
+                "echo ${$:-x}",
+                "echo \\${:-x}",
+                "echo '${:-x}'",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "cat ${:-~/a/b/proj/t/id_rsa}",
+                "cat ${:-~}/a/b/proj/t/id_rsa",
+                "grep -r PRIVATE ${:-~}",
+                "cat ${:-}~/a/b/proj/t/id_rsa",
+                "cat ${:+x}~/a/b/proj/t/id_rsa",
+                "cat ${:-}=ls",
+                "cat ${:-=ls}",
+                "cat ${:+x}=ls",
+                "cat ${=:-~/a/b/proj/t/id_rsa}",
+                "cat ${^:-~}/a/b/proj/t/id_rsa",
+                "cat ${=~:-~}/a/b/proj/t/id_rsa",
+                'cat ${"":-~}/a/b/proj/t/id_rsa',
+                "cat ${''^:-~}/a/b/proj/t/id_rsa",
+                "cat ${$(true):-~}/a/b/proj/t/id_rsa",
+                "echo $(cat ${:-=ls})",
+                'echo "${:-x}"',
+                "echo ${:-x}",  # the cost
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
             self.assert_allowed('f=~/a/b/proj/README.md; cat "$f"', "the control")
@@ -14375,6 +14416,11 @@ class DifferentialAgainstZsh(unittest.TestCase):
         "wc -c $(true)=ls",
         # And `+` on a name the command may not have set
         "false && v=; wc -c ${v+x}=ls",
+        # And zsh's braces with no name, which bash rejects
+        "wc -c ${:-}=ls",
+        "wc -c ${:-=ls}",
+        "wc -c ${:+x}=ls",
+        'wc -c ${"":-=ls}',
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14426,6 +14472,13 @@ class DifferentialAgainstZsh(unittest.TestCase):
         # Or `+` on a name the command may not have set
         ("", "false && v=; wc -c ${v+x}~/f"),
         ("", "v=a | wc -c ${v+x}~/f"),
+        # Or zsh's braces with no name, which bash rejects
+        ("", "wc -c ${:-~/f}"),
+        ("", "wc -c ${:-~}/f"),
+        ("", "wc -c ${=:-~/f}"),
+        ("", "wc -c ${^~:-~}/f"),
+        ("", 'wc -c ${"":-~}/f'),
+        ("", "wc -c ${$(true):-~}/f"),
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):

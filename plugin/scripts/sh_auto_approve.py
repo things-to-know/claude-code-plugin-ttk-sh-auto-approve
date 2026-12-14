@@ -545,6 +545,15 @@ INDIRECT = re.compile(r"\$\{!(?![A-Za-z_][A-Za-z0-9_]*(?:\[[@*]\]|[@*])\})")
 # turn the value into a glob, and a zsh glob qualifier `*(e:cmd:)` runs a command.
 ZSH_PARAMETER_FLAGS = re.compile(r"\$\{\s*\(")
 ZSH_GLOB_SUBST = re.compile(r"\$\{?~")
+# zsh's braces with no name in front of an operator, as `${:-word}`, which gives the word, and
+# `${:+word}`, which gives nothing, behind the `=`, `^` and `~` flags too: the zsh 5.9 manual says
+# that in `${name:-word}`, "name may be omitted, in which case word is always substituted". bash
+# rejects them as a bad substitution, so the readers, which read the word as bash does, never
+# place it, and zsh expands a `~` or an `=cmd` the word leaves. By then a quoted name, as in
+# `${"":-word}`, or a command's output, as in `${$(true):-word}`, is a placeholder (`_scan`), and
+# zsh takes an empty one for no name. `${#:-word}` is bash's `$#` with a default, and zsh's length
+# of the word: a number in both.
+ZSH_NAMELESS_PARAMETER = re.compile(r"\$\{(?:[=^~]|\x01\d+\x01)*:")
 
 # A `printf` conversion: `%%`, or a position (`%1$d`), flags, a width and a precision, each a
 # number or a `*` that takes it from an operand (`%*s`, `%.*f`, `%*2$d`), length modifiers, and
@@ -10864,7 +10873,8 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     # `${name:=value}` is the third: it runs nothing, and it hands the *next* command a
     # value -- a writing flag, or a new `PATH` -- with no `name=` anywhere to be found.
     # The rest re-evaluate a value the module never read; see `SUBSCRIPT` and
-    # `ZSH_PARAMETER_FLAGS` for what each one runs.
+    # `ZSH_PARAMETER_FLAGS` for what each one runs. The last gives a word only zsh reads; see
+    # `ZSH_NAMELESS_PARAMETER`.
     for text in [reduced] + [value for kind, value in parts if kind == DOUBLE_QUOTED]:
         if PARAMETER_TRANSFORM.search(text) or BRACE_SUBSTITUTION.search(text):
             raise NotReadOnly("deferred command substitution")
@@ -10879,6 +10889,8 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
             raise NotReadOnly("arithmetic over a value the module did not read")
         if ZSH_PARAMETER_FLAGS.search(text) or ZSH_GLOB_SUBST.search(text):
             raise NotReadOnly("zsh expansion that re-evaluates a value")
+        if ZSH_NAMELESS_PARAMETER.search(text):
+            raise NotReadOnly("zsh expansion with no parameter name")
 
     # zsh replaces `=ls` with the path of `ls`, a file on `PATH` that neither layer reads, and
     # bash leaves it as it is. Read before the redirections are stripped, so that a `<` target

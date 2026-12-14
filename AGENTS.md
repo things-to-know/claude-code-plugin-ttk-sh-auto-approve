@@ -216,6 +216,16 @@ insists on its own filename, symlink to this file rather than copying it.
     `CLAUDE_CODE_SHELL` names. Every rule has to hold under both grammars.
   - When only one shell expands a construct (zsh's `${(e)x}`, `$~x`, glob qualifiers, `=(...)`,
     `echo` escapes without `-e`), refuse it wherever it is spelled.
+    - And zsh's braces with no name, as `${:-x}`, which gives the word, and `${:+x}`, which gives
+      nothing (`ZSH_NAMELESS_PARAMETER`): bash rejects them as a bad substitution
+      - zsh 5.9 printed a fake key for `cat ${:-~/.ssh/id_rsa}`, and the bytes of `/usr/bin/ls`
+        for `cat ${:-=ls}`
+      - Behind zsh's `=`, `^` and `~` flags too, and with a quoted name or a command's output,
+        which zsh takes for no name where it's empty, as in `${"":-x}`
+      - Not `${#:-x}`: `$#` with a default to bash, and the word's length to zsh, a number in both
+      - Not `"${"":-x}"`, which the hook reads as 2 quoted words: zsh expands no `~` or `=` in
+        double quotes
+      - At a cost: `echo ${:-x}` is refused
     - Except a tilde, which the hook reads as each shell expands it (`_tilde_readings`): zsh's
       `~"/x"` and `""~/x`, and bash's `x=~/y` in an argument
       - A word is approved only where every reading is, and Layer B reads each of them
