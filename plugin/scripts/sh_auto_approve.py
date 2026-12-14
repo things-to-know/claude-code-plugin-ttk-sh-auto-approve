@@ -10461,6 +10461,27 @@ def _braces_end(chunk: str, start: int) -> int | None:
     return None
 
 
+# A use `_value_leaves_a_zsh_start` reads as one of a value no reader resolved: a command's output
+UNREAD_USE = "\x00"
+
+# What `_value_leaves_a_zsh_start` reads a value no reader resolved as: it may be empty, or end
+# with a blank or a `:`. A name a glob or `$(ls)` list picks is a file's, which isn't empty.
+UNREAD_START_VALUES = ("", " ", ":")
+PICKED_START_VALUES = ("a", "a ", "a:")
+
+
+def _unread_start_values(loop: list[str] | None) -> list[str]:
+    """What `_value_leaves_a_zsh_start` reads a name as whose values no reader resolved.
+
+    ``loop`` holds the values its `for` list gives it, `_literal_loop_values`, if any. A copy,
+    as `w=$v`, a command's output, as `v=$(true)`, and any other binding the readers don't read
+    may hold any text. A `for` list's `PICKED` value is a file's name.
+    """
+    if loop is None or any(UNREAD_VALUE in one or OPERATOR_VALUE in one for one in loop):
+        return list(UNREAD_START_VALUES)
+    return [one for value in loop for one in (PICKED_START_VALUES if PICKED in value else (value,))]
+
+
 def _value_leaves_a_zsh_start(
     token: str, parts: list[tuple[str, str]], values: dict[str, list[str] | None]
 ) -> bool:
@@ -10495,10 +10516,13 @@ def _value_leaves_a_zsh_start(
     hard to find, as in `$v:s/a//`, so any `~` or `=` after either counts, as after an operator
     whose end isn't found.
 
-    Only a name ``values`` holds values for counts: the readers take a name this module didn't
-    read as a value they cannot resolve, as `cat $v~/x` reads it. An `=` counts at a word's
-    start alone, with more after it: `_zsh_equals_expansion` refuses one in a value after any
-    expansion.
+    ``values`` holds each name the command binds, with its values, or `_unread_start_values`
+    where no reader resolved them: a copy, as `w=$v`, may be empty, as can a command's output,
+    as `v=$(true)`, and one in the word, as `$(true)~/x`. With `v=`, zsh 5.9 read the home
+    directory's `notes` for `w=$v; cat $w~/notes`, and with `v=$(true)` for `$v~/notes` (#237).
+    A name the command doesn't bind is left out: the readers take it as a value they cannot
+    resolve, as `cat $v~/x` reads it. An `=` counts at a word's start alone, with more after
+    it: `_zsh_equals_expansion` refuses one in a value after any expansion.
     """
     # Whether a word or a value may start here, with only empty text since, and whether a value
     # this command sets stands in that text
@@ -10533,7 +10557,9 @@ def _value_leaves_a_zsh_start(
         text(token[index : match.start()], quoted=False)
         kind, content = parts[int(match.group(1))]
         if kind in RUNS_A_COMMAND:
-            pieces.append(("", True, "", ""))  # a command's output, which this module didn't read
+            # A command's output, which may be split, as an unquoted one is: one in double quotes
+            # is a part beside the quoted text, as unquoted text beside a quote is
+            pieces.append(("", False, UNREAD_USE, ""))
         elif kind == DOUBLE_QUOTED:
             text(content, quoted=True)
         else:
@@ -10543,9 +10569,12 @@ def _value_leaves_a_zsh_start(
 
     for position, (char, quoted, name, flags) in enumerate(pieces):
         if name is not None:
-            held = values.get(name) if name else None
-            if held is None:
-                continue  # a value this module didn't read, which the readers read as such
+            if name == UNREAD_USE:
+                held = list(UNREAD_START_VALUES)
+            else:
+                held = values.get(name) if name else None
+                if held is None:
+                    continue  # a name the command doesn't bind, which the readers read as unread
             if "?" in flags:
                 # A suffix whose end isn't found: any `~` or `=` after it may be at a start
                 rest = pieces[position + 1 :]
@@ -10956,10 +10985,15 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
             known_values[name] = [*values, *known_values[name]]
 
     # Each reader puts a value the command sets in its place, which can leave a `~` or an `=cmd`
-    # where zsh expands it, after `_tilde_readings` and `_zsh_equals_expansion` read the word
+    # where zsh expands it, after `_tilde_readings` and `_zsh_equals_expansion` read the word. A
+    # value no reader resolved may be any text, `_unread_start_values`
+    start_values: dict[str, list[str] | None] = {
+        name: values if values is not None else _unread_start_values(loop_values.get(name))
+        for name, values in known_values.items()
+    }
     for line in reduced.split("\n"):
         for token in _tokenize(line):
-            if _value_leaves_a_zsh_start(token, parts, known_values):
+            if _value_leaves_a_zsh_start(token, parts, start_values):
                 raise NotReadOnly(
                     f"a value may leave a `~` or `=` zsh expands: {_expand(token, parts)}"
                 )

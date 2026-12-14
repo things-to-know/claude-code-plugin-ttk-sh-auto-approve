@@ -244,9 +244,13 @@ insists on its own filename, symlink to this file rather than copying it.
           applies to the value, in double quotes too (#232): any `~` or `=` after one refuses the
           word, as a modifier's end is hard to find
           - What zsh reads there otherwise, as an absolute path, is #231's and #212's
+        - And a value no reader resolves, as a copy in `w=$v` or a command's output in
+          `v=$(true)`, read as one that may be empty or end with a blank or a `:` (#237)
+          - And a command's output in the word, as `$(true)~/x`
+          - And a name zsh's short `for` binds, as in `for v in '' a; cat $v~/x`
+          - A name a glob or `$(ls)` list picks is a file's, which isn't empty
+          - At a cost: `n=$(wc -l < f); echo $n=lines` is refused
         - A name the command doesn't set is left to the readers, which can't resolve it
-        - So is a name the readers take as unread, as one zsh's short `for` binds in
-          `for v in '' a; cat $v~/x`
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
   - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or

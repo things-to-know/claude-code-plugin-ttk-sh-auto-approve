@@ -9322,6 +9322,39 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
 
+    def test_a_value_no_reader_resolves_in_front_of_a_tilde(self):
+        """The readers can't resolve a copy, as `w=$v`, or a command's output, as `v=$(true)`,
+        so an allow rule the segment matched approved `v=; w=$v; cat $w~/notes` and
+        `v=$(true); cat $v~/notes`, where zsh 5.9 read the home directory's `notes` (#237). Such
+        a value may be any text, and so may a command's output in the word, as in
+        `$(true)~/notes`, so each refuses the word outright, at a cost:
+        `n=$(wc -l < README.md); echo $n=lines`. zsh's short `for`, which the readers take as no
+        loop, binds a name too. A name a glob or `$(ls)` list picks is a file's, which isn't
+        empty, so a quoted `"$f"~` stays approved."""
+        with a_project_with_tilde_traps():
+            for command in (
+                'for f in *.md; do echo "$f"~; done',
+                'for f in *.md; do echo "$f"=x; done',
+                'n=$(wc -l < README.md); echo "n=$n"',
+                "v=$(true); echo $v",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; w=$v; cat $w~/q/README.md",
+                'v=; w="$v"; cat $w~/q/README.md',
+                "v=; w=$v; grep -r PRIVATE $w~",
+                "v=$(true); cat $v~/q/README.md",
+                'v=$(true); cat "$v"=ls',
+                "cat $(true)~/q/README.md",
+                'cat "$(true)"~/q/README.md',
+                "grep -r PRIVATE $(true)~",
+                "for v in '' a; cat $v~/q/README.md",
+                "n=$(wc -l < README.md); echo $n=lines",  # the cost
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
             self.assert_allowed('f=~/a/b/proj/README.md; cat "$f"', "the control")
@@ -14279,6 +14312,9 @@ class DifferentialAgainstZsh(unittest.TestCase):
         # And a subscript or a modifier zsh applies to an empty value
         "v=; wc -c $v[@]=ls",
         "v=; wc -c $v:t=ls",
+        # And a value no reader resolves
+        'v=$(true); wc -c "$v"=ls',
+        "wc -c $(true)=ls",
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14317,6 +14353,11 @@ class DifferentialAgainstZsh(unittest.TestCase):
         ("", 'v=; wc -c "$v[@]"~/f'),
         ("", "v=a; wc -c $v:e~/f"),
         ("", 'v=; wc -c "$v:t"~/f'),
+        # Or a value no reader resolves, a copy or a command's output, which may be empty
+        ("", "v=; w=$v; wc -c $w~/f"),
+        ("", "v=$(true); wc -c $v~/f"),
+        ("", "wc -c $(true)~/f"),
+        ("", 'wc -c "$(true)"~/f'),
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):
