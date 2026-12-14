@@ -545,6 +545,15 @@ INDIRECT = re.compile(r"\$\{!(?![A-Za-z_][A-Za-z0-9_]*(?:\[[@*]\]|[@*])\})")
 # turn the value into a glob, and a zsh glob qualifier `*(e:cmd:)` runs a command.
 ZSH_PARAMETER_FLAGS = re.compile(r"\$\{\s*\(")
 ZSH_GLOB_SUBST = re.compile(r"\$\{?~")
+# zsh's braces with no name in front of an operator, as `${:-word}`, which gives the word, and
+# `${:+word}`, which gives nothing, behind the `=`, `^` and `~` flags too: the zsh 5.9 manual says
+# that in `${name:-word}`, "name may be omitted, in which case word is always substituted". bash
+# rejects them as a bad substitution, so the readers, which read the word as bash does, never
+# place it, and zsh expands a `~` or an `=cmd` the word leaves. By then a quoted name, as in
+# `${"":-word}`, or a command's output, as in `${$(true):-word}`, is a placeholder (`_scan`), and
+# zsh takes an empty one for no name. `${#:-word}` is bash's `$#` with a default, and zsh's length
+# of the word: a number in both.
+ZSH_NAMELESS_PARAMETER = re.compile(r"\$\{(?:[=^~]|\x01\d+\x01)*:")
 
 # A `printf` conversion: `%%`, or a position (`%1$d`), flags, a width and a precision, each a
 # number or a `*` that takes it from an operand (`%*s`, `%.*f`, `%*2$d`), length modifiers, and
@@ -1929,6 +1938,12 @@ def _tilde_reading(
     `~"/x"` and `a':'~/x` as they are spelled. zsh expands wherever the `~` itself is unquoted, the
     prefix running to the next `/` or `:` however quoted: `~"/x"` is its home directory's `x`.
 
+    They differ on an empty quote too. bash looks for a tilde in the word as written, so an empty
+    quote in front of the `~` keeps it. zsh looks once the quotes are gone, unless a startup file
+    sets `SH_FILE_EXPANSION`, so a `~` with only empty quotes in front of it is where it would be
+    without them: zsh 5.9 read `""~/x` and `''~/x` as the home directory's `x`, where bash 5.2
+    read `~/x` in the working directory (#229).
+
     With ``marked``, each glob character a quote holds is marked as `_glob_word` marks it.
     """
     starts = {0}
@@ -1938,6 +1953,9 @@ def _tilde_reading(
     index = 0
     while index < len(elements):
         char, quoted = elements[index]
+        if index in starts and not char and not bash:
+            # An empty quote, which zsh has removed by the time it reads the tilde
+            starts.add(index + 1)
         if index in starts and char == "~" and not quoted:
             delimiters = "/:" if value_from is not None and index >= value_from else "/"
             end = index + 1
@@ -10376,9 +10394,16 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
     read as an assignment is, as `--file==ls` is. A quoted part or an expansion can supply the
     `:`, or nothing at all: `x=a':'=ls` and `p=; x=$p=ls` each expand. A `=` on its own, as in
     `test a = b`, is left as it is. ``token`` is a reduced word, so a quoted `=` is in ``parts``,
-    and expands nothing.
+    and expands nothing. An empty quote in front of the `=` is gone when zsh reads it, as
+    `_tilde_reading` says for a `~`: zsh 5.9 made `""=ls` and `''=ls` the path of `ls` (#229).
     """
-    if token.startswith("=") and len(token) > 1:
+    start = 0
+    while (quote := PLACEHOLDER.match(token, start)) is not None:
+        kind, value = parts[int(quote.group(1))]
+        if value or kind in RUNS_A_COMMAND:
+            break
+        start = quote.end()
+    if token.startswith("=", start) and len(token) > start + 1:
         return True
     _, equals, value = token.partition("=")
     if not equals:
@@ -10389,6 +10414,241 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
         before = _expand(value[:index], parts).rpartition(":")[2]
         if not before or "$" in before or SUBSTITUTION_MARKER in before:
             return True
+    return False
+
+
+# A name's use, as zsh reads it, for `_value_leaves_a_zsh_start`: `${name}` and `$name`, each
+# with zsh's `=`, `^` and `~` flags in front of the name, `ZSH_GLOB_SUBST` refusing the `~` alone
+# or first, and `${name[...]}`, then the `}`, or none where an operator follows, as in
+# `${name:-x}`; then zsh's nested substitution, a `${` with an expansion in place of the name, as
+# in `${${v}}`, or a command's output, which ends the text; then any other `$` form, as
+# `TEXT_EXPANSION` takes it, `${$}` included
+ZSH_NAME_USE = re.compile(
+    r"\$(?:\{([=^~]*)([A-Za-z_][A-Za-z0-9_]*)(\[[^]{}]*\])?(\}?)"
+    r"|([=^~]*)([A-Za-z_][A-Za-z0-9_]*)|(\{[=^#+~]*)(?=\$(?!\})|\Z)|\{[^}]*\}|.?)"
+)
+
+# What zsh reads after an unbraced name, where bash reads text: a subscript, and a modifier, the
+# letters zsh's manual lists, as in `$v[1]` and `$v:t`. `$r:README.md` is text to zsh too.
+ZSH_UNBRACED_SUFFIX = re.compile(r"\[|:[aAcefFghlpPqQrsStuwWx&]")
+
+
+# The operators bash's manual page names "Use Default Values", `:-` and `-`, which give the value or
+# the word, and "Use Alternate Value", `:+` and `+`, which give the word or nothing: `${v:-x}` gives
+# the value unless it's empty, and `${v-x}` unless it's unset
+DEFAULT_OR_ALTERNATE_OPERATOR = re.compile(r"(:?)([-+])(.*)", re.DOTALL)
+
+
+def _operator_results(operand: str, held: list[str]) -> list[str] | None:
+    """What `${v<operand>}` can give with ``held`` the values of `v`, or None where it isn't read.
+
+    `:-` and `-` give the value or the word, `:+` and `+` the word or nothing. A word that holds
+    an expansion isn't read, and nor is any other operator: a trim, as `#a`, or an offset.
+
+    `+` gives nothing where the name isn't set, which a name the command binds may not be where
+    the word uses it: zsh 5.9 read the home directory's `notes` for
+    `false && v=; cat ${v+x}~/notes`. So it may give nothing for any name.
+    """
+    match = DEFAULT_OR_ALTERNATE_OPERATOR.fullmatch(operand)
+    if match is None or "$" in operand:
+        return None
+    colon, sign, word = match.groups()
+    if sign == "-":
+        return [one if one or not colon else word for one in held]
+    results = [word if one or not colon else "" for one in held]
+    return results if colon else ["", *results]
+
+
+def _braces_end(chunk: str, start: int) -> int | None:
+    """Where the expansion whose `${` is before ``start`` ends in ``chunk``, past its `}`.
+
+    None where its `}` isn't in ``chunk``, as for `${v:-"x"}`, whose quote ends the chunk.
+    """
+    depth, index = 1, start
+    while index < len(chunk):
+        if chunk.startswith("${", index):
+            depth, index = depth + 1, index + 2
+            continue
+        if chunk[index] == "}":
+            depth -= 1
+            if not depth:
+                return index + 1
+        index += 1
+    return None
+
+
+# A use `_value_leaves_a_zsh_start` reads as one of a value no reader resolved: a command's output
+UNREAD_USE = "\x00"
+
+# What `_value_leaves_a_zsh_start` reads a value no reader resolved as: it may be empty, or end
+# with a blank or a `:`. A name a glob or `$(ls)` list picks is a file's, which isn't empty.
+UNREAD_START_VALUES = ("", " ", ":")
+PICKED_START_VALUES = ("a", "a ", "a:")
+
+
+def _unread_start_values(loop: list[str] | None) -> list[str]:
+    """What `_value_leaves_a_zsh_start` reads a name as whose values no reader resolved.
+
+    ``loop`` holds the values its `for` list gives it, `_literal_loop_values`, if any. A copy,
+    as `w=$v`, a command's output, as `v=$(true)`, and any other binding the readers don't read
+    may hold any text. A `for` list's `PICKED` value is a file's name.
+    """
+    if loop is None or any(UNREAD_VALUE in one or OPERATOR_VALUE in one for one in loop):
+        return list(UNREAD_START_VALUES)
+    return [one for value in loop for one in (PICKED_START_VALUES if PICKED in value else (value,))]
+
+
+def _value_leaves_a_zsh_start(
+    token: str, parts: list[tuple[str, str]], values: dict[str, list[str] | None]
+) -> bool:
+    """Whether a value this command sets may put a `~`, or an `=cmd`, where zsh expands it.
+
+    zsh expands both after the word's expansions, `_tilde_reading`, so with only empty text in
+    front of one since the word's start, it reads it there: with `v=`, zsh 5.9 read `$v~/x` and
+    `"$v"~/x` as the home directory's `x`, and `$v=ls` as the path of `ls`, where bash 5.2 kept
+    each (#229). The readers put a value the command sets in its place only after
+    `_tilde_readings` has read the word, so they read `~/x` in the working directory.
+
+    A value can make the start too: one that ends with a `:` in a value, as `$v` in `q=x$v~/y`
+    with `v=a:`, which zsh 5.9 expanded in an assignment and under `MAGIC_EQUAL_SUBST`, and one
+    that ends with a blank in an unquoted use, as `$v~/x` with `v='a '`, which zsh 5.9 split
+    into `a` and the home directory's `x` under `SH_WORD_SPLIT`. A startup file can set both
+    options. A value starts there after the word's first unquoted `=` past its start, and
+    after each `:` since, quoted or not, as `_tilde_reading` reads it for zsh.
+
+    zsh's flags in front of a name, and a subscript inside its braces, leave a use of it, which
+    the readers can't resolve: `$=v`, `$^v`, `${=v}` and `${^v}` are uses of `v`, the `=`
+    splitting the value even in double quotes, and `${v[1]}` one that may be empty, or any one
+    character of the value. With `v=`, zsh 5.9 read the home directory's `x` for each of
+    `$=v~/x`, `$^v~/x` and `${v[1]}~/x` (#234), and for `${=~v}~/x`, `$=~v~/x` and `${^~v}~/x`,
+    whose `~` flag `ZSH_GLOB_SUBST` refuses only alone or first. An operator in the braces can
+    leave nothing too: zsh 5.9 read the same for `${v:-}~/x`, and for `${v#a}~/x` with `v=a`.
+    `_operator_results` reads the defaults and the alternates, `:-`, `-`, `:+` and `+`, and any
+    other operator may give nothing. Past a quote or a command's output in the braces this
+    doesn't find their end, so any `~` or `=` after them counts, as for `${v:-""}~/x`.
+
+    zsh applies a subscript or a modifier after an unbraced name too, `ZSH_UNBRACED_SUFFIX`, in
+    double quotes as well, and bash reads it as text: with `v=`, zsh 5.9 read the home
+    directory for `$v[1]~` and `"$v:t"~`, and with `v=a`, for `$v:e~` (#232). A modifier's end is
+    hard to find, as in `$v:s/a//`, so any `~` or `=` after either counts, as after an operator
+    whose end isn't found.
+
+    zsh's nested substitution, as `${${v}}`, uses a value as well, which bash refuses as a bad
+    substitution: with `v=`, zsh 5.9 read the home directory's `notes` for `${${v}}~/notes`, and
+    for `${${v#a}}~/notes` with `v=a`. It is read as a value no reader resolved, whatever it
+    holds, and past a quote or a command's output its end isn't found, as an operator's.
+
+    ``values`` holds each name the command binds, with its values, or `_unread_start_values`
+    where no reader resolved them: a copy, as `w=$v`, may be empty, as can a command's output,
+    as `v=$(true)`, and one in the word, as `$(true)~/x`. With `v=`, zsh 5.9 read the home
+    directory's `notes` for `w=$v; cat $w~/notes`, and with `v=$(true)` for `$v~/notes` (#237).
+    A name the command doesn't bind is left out: the readers take it as a value they cannot
+    resolve, as `cat $v~/x` reads it. An `=` counts at a word's start alone, with more after
+    it: `_zsh_equals_expansion` refuses one in a value after any expansion.
+    """
+    # Whether a word or a value may start here, with only empty text since, and whether a value
+    # this command sets stands in that text
+    word, value, bound = True, False, False
+    # Whether the word's first `=` past its start opened a value, and whether a `:` starts one
+    opened = colons = False
+    # A character or a name, its quoting, and how zsh reads the name: `=` splits the value, `[`
+    # takes one character of it, or none, `%` is an operator's, whose text `operands` holds, and
+    # `?` an operator, a subscript or a modifier whose end isn't found
+    pieces: list[tuple[str, bool, str | None, str]] = []
+    operands: dict[int, str] = {}
+
+    def text(chunk: str, *, quoted: bool) -> None:
+        index = 0
+        while (match := ZSH_NAME_USE.search(chunk, index)) is not None:
+            pieces.extend((char, quoted, None, "") for char in chunk[index : match.start()])
+            flags = (match.group(1) or match.group(5) or "") + ("[" if match.group(3) else "")
+            index = match.end()
+            if match.group(2) is not None and not match.group(4):
+                end = _braces_end(chunk, index)
+                if end is None:
+                    flags, index = flags + "?", len(chunk)
+                else:
+                    flags, operands[len(pieces)], index = flags + "%", chunk[index : end - 1], end
+            elif match.group(6) is not None and ZSH_UNBRACED_SUFFIX.match(chunk, index):
+                flags += "?"  # whose end this doesn't find: its text stays in the pieces after
+            elif match.group(7) is not None:
+                end = _braces_end(chunk, index)
+                if end is None:
+                    flags, index = "?", len(chunk)
+                else:
+                    index = end
+                pieces.append(("", quoted, UNREAD_USE, flags))
+                continue
+            pieces.append(("", quoted, match.group(2) or match.group(6) or "", flags))
+        pieces.extend((char, quoted, None, "") for char in chunk[index:])
+
+    index = 0
+    for match in PLACEHOLDER.finditer(token):
+        text(token[index : match.start()], quoted=False)
+        kind, content = parts[int(match.group(1))]
+        if kind in RUNS_A_COMMAND:
+            # A command's output, which may be split, as an unquoted one is: one in double quotes
+            # is a part beside the quoted text, as unquoted text beside a quote is
+            pieces.append(("", False, UNREAD_USE, ""))
+        elif kind == DOUBLE_QUOTED:
+            text(content, quoted=True)
+        else:
+            pieces.extend((char, True, None, "") for char in content)
+        index = match.end()
+    text(token[index:], quoted=False)
+
+    for position, (char, quoted, name, flags) in enumerate(pieces):
+        if name is not None:
+            if name == UNREAD_USE:
+                held = list(UNREAD_START_VALUES)
+            else:
+                held = values.get(name) if name else None
+                if held is None:
+                    continue  # a name the command doesn't bind, which the readers read as unread
+            if "?" in flags:
+                # A suffix whose end isn't found: any `~` or `=` after it may be at a start
+                rest = pieces[position + 1 :]
+                if any(one in ("~", "=") and not inside for one, inside, *_ in rest):
+                    return True
+                word = value = bound = False
+                continue
+            held = held or [""]
+            if "[" in flags:
+                held = ["", *held, *(one for each in held for one in each)]
+            if "%" in flags:
+                # What an operator leaves: `_operator_results`, or else what may be empty, and
+                # ends with a character of the value or of the operator's own text, unless that
+                # text holds an expansion, which can give any text
+                operand = operands[position]
+                results = _operator_results(operand, held)
+                if results is not None:
+                    held = results
+                elif "$" in operand:
+                    held = ["", " ", ":"]
+                else:
+                    held = ["", *held, *(one for each in (*held, operand) for one in each)]
+            blank = (not quoted or "=" in flags) and any(
+                one[-1:] in FIELD_SEPARATORS for one in held
+            )
+            colon = colons and any(one.endswith(":") for one in held)
+            word = (word and "" in held) or blank
+            value = (value and "" in held) or colon
+            bound = word or value
+            if blank:
+                opened = False  # a word of its own, whose first `=` opens a value
+            continue
+        if not quoted and bound:
+            if char == "~" and (word or value):
+                return True
+            if char == "=" and word and position + 1 < len(pieces):
+                return True
+        if char == "=" and not quoted and not opened and position:
+            opened = colons = value = True
+            word = bound = False
+        elif char == ":" and colons:
+            value, word, bound = True, False, False
+        else:
+            word = value = bound = False
     return False
 
 
@@ -10613,7 +10873,8 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     # `${name:=value}` is the third: it runs nothing, and it hands the *next* command a
     # value -- a writing flag, or a new `PATH` -- with no `name=` anywhere to be found.
     # The rest re-evaluate a value the module never read; see `SUBSCRIPT` and
-    # `ZSH_PARAMETER_FLAGS` for what each one runs.
+    # `ZSH_PARAMETER_FLAGS` for what each one runs. The last gives a word only zsh reads; see
+    # `ZSH_NAMELESS_PARAMETER`.
     for text in [reduced] + [value for kind, value in parts if kind == DOUBLE_QUOTED]:
         if PARAMETER_TRANSFORM.search(text) or BRACE_SUBSTITUTION.search(text):
             raise NotReadOnly("deferred command substitution")
@@ -10628,6 +10889,8 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
             raise NotReadOnly("arithmetic over a value the module did not read")
         if ZSH_PARAMETER_FLAGS.search(text) or ZSH_GLOB_SUBST.search(text):
             raise NotReadOnly("zsh expansion that re-evaluates a value")
+        if ZSH_NAMELESS_PARAMETER.search(text):
+            raise NotReadOnly("zsh expansion with no parameter name")
 
     # zsh replaces `=ls` with the path of `ls`, a file on `PATH` that neither layer reads, and
     # bash leaves it as it is. Read before the redirections are stripped, so that a `<` target
@@ -10753,6 +11016,20 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
             known_values[name] = None
         else:
             known_values[name] = [*values, *known_values[name]]
+
+    # Each reader puts a value the command sets in its place, which can leave a `~` or an `=cmd`
+    # where zsh expands it, after `_tilde_readings` and `_zsh_equals_expansion` read the word. A
+    # value no reader resolved may be any text, `_unread_start_values`
+    start_values: dict[str, list[str] | None] = {
+        name: values if values is not None else _unread_start_values(loop_values.get(name))
+        for name, values in known_values.items()
+    }
+    for line in reduced.split("\n"):
+        for token in _tokenize(line):
+            if _value_leaves_a_zsh_start(token, parts, start_values):
+                raise NotReadOnly(
+                    f"a value may leave a `~` or `=` zsh expands: {_expand(token, parts)}"
+                )
 
     # Loop variables whose `in` list is all literal non-flag words, with the values the command
     # sets in place. Collected across every segment first, because the header that binds a name

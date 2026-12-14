@@ -6057,13 +6057,16 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         `=ls` (#61). It does the same in an assignment's value, at its start or after a `:`, both
         of which a quoted part or an expansion can supply, and with `magic_equal_subst` in any
         word with a `=`. Refused outright, as zsh's other expansions are. zsh 5.9 read
-        `/usr/bin/ls` for each, as `DifferentialAgainstZsh` checks."""
+        `/usr/bin/ls` for each, as `DifferentialAgainstZsh` checks. An empty quote in front of
+        the `=` is gone by the time zsh reads it, so `""=ls` is the path of `ls` too (#229)."""
         for command in (
             "cat '=ls'",
             "grep -c x \\=ls AGENTS.md",
             "wc -l < '=ls'",
             "head -c 4 AGENTS.md",
             "test a = b",  # a `=` on its own
+            'echo ""=',  # one too, once the quote is gone
+            'cat a""=ls',
             "x=a=b; echo $x",
             "x=a'b'=c; echo $x",
             "x=a:'='ls; echo $x",
@@ -6087,6 +6090,10 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             "x=a':'=ls; echo $x",
             "p=; x=$p=ls; cat $x",
             "grep --file==ls AGENTS.md",
+            'cat ""=ls',
+            "cat ''=ls",
+            'cat """"=ls',
+            'wc -l < ""=ls',
         ):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
@@ -9157,6 +9164,295 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
         with a_project_with_tilde_traps():
             self.assert_allowed("cat '~/q/README.md'", "the control")
             self.assert_refused('cat ~"/q/README.md"')
+
+    def test_an_empty_quote_in_front_of_a_tilde(self):
+        """zsh reads a `~` once the word's quotes are gone, so one with only empty quotes in front
+        of it is where it would be without them, and bash keeps it: zsh 5.9 printed a fake key for
+        `cat ""~/.ssh/id_rsa`, `cat ''~/.ssh/id_rsa` and `wc -c ""~/.ssh/*`, and searched the home
+        directory for `grep -r x ""~`, where bash 5.2 read `~` in the working directory (#229).
+        Each reading is read, as for `~"/x"`: one that both shells place in the project is
+        approved. The `a:` link makes `a:<home>` the home directory, so `f` holds the path of the
+        key to zsh."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "cat '~/q/README.md'",
+                'cat ""~/a/b/proj/README.md',  # the project's, and a file of its `~` to bash
+                'cat a""~/q/README.md',  # neither expands it: the directory `a~`
+                "grep -h --file='~/q/README.md' README.md",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                'cat ""~/.ssh/id_rsa',
+                "cat ''~/.ssh/id_rsa",
+                'cat """"~/.ssh/id_rsa',
+                'head -c 3 ""~/.ssh/id_rsa',
+                'wc -c ""~/.ssh/*',
+                'ls ""~/.ssh',
+                'cat ""~root/.ssh/id_rsa',
+                'for f in ""~/.ssh; do cat $f/id_rsa; done',  # `main` left it to a `cat` rule
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+            for command in (
+                'cat ""~/q/README.md',  # the home directory's `q`, which isn't there
+                'grep -rh PRIVATE ""~',
+                'grep -rh PRIVATE ""~/.',
+                'q=""~/a/b/proj/README.md; cat "$q"',  # stored differently, not read
+                'f=a:""~/.ssh/id_rsa; cat "$f"',
+                # `magic_equal_subst`, which a startup file can set, expands it after the `=`
+                'grep -h --file=""~/q/README.md README.md',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused(command)
+
+    def test_a_value_the_command_sets_in_front_of_a_tilde(self):
+        """The readers put a value the command sets in its place after the word's tildes are
+        read, so with `v=` they read `$v~/x` as `~/x` in the working directory, where zsh 5.9 read
+        the home directory's `x`, and `$v=ls` as a file `=ls`, where zsh read the path of `ls`
+        (#229). A value can make the start too: one that ends with a `:` in a value, which zsh
+        reads under `magic_equal_subst`, and one that ends with a blank where an unquoted `$v`
+        splits it, under `sh_word_split`; zsh 5.9 read `<home>/notes` for `v='a '; cat $v~/notes`
+        with the option set. Refused outright, as `=ls` is. A name the command doesn't set is
+        one the readers can't resolve. So are zsh's `$=v`, `$^v`, `${=v}`, `${^v}` and `${v[1]}`,
+        which are uses of `v` all the same: with `v=`, zsh 5.9 read the home directory's `notes`
+        for each of them followed by `~/notes`, and `$=v` splits `v='a '` in double quotes too
+        (#234), as it did for `${=~v}`, `$=~v` and `${^~v}`, whose `~` flag behind another
+        `ZSH_GLOB_SUBST` lets through. And an operator in the braces, which can leave nothing:
+        zsh 5.9 read the same for `v=; cat ${v:-}~/notes`, `v=a; cat ${v#a}~/notes` and
+        `v=; cat ${v:-""}~/notes`. A default gives the value or the word, so `v=a; echo ${v:-x}~`
+        prints `a~`."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "v=a; cat $v~/q/README.md",
+                'for v in a b; do cat "$v"~/q/README.md; done',
+                "v='a '; cat \"$v\"~/q/README.md",  # quoted, so not split
+                "v=a; cat x=$v~/q/README.md",
+                "v=; cat a$v~/q/README.md",
+                "v=; cat '~'$v/q/README.md",
+                "v=; echo $v=",  # an `=` on its own
+                "for n in a b; do echo $n=1; done",
+                "v=a; echo $=v~",  # a value that can't be empty, with zsh's flag
+                "v=a; echo ${=~v}~",
+                "for v in a b; do echo ${=v}~; done",
+                "v=; echo x${v[1]}~",
+                'v=; echo "${v[1]}~"',
+                "v=a; echo ${v:-x}~",  # the value, which isn't empty
+                'v=; echo "${v:-x}"~',  # the word
+                "n=1; echo ${n:-0}=x",
+                "v=a; echo x${v#a}~",
+                'v=a; echo "x${v#a}"~',
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; cat $v~/q/README.md",
+                'v=; cat "$v"~/q/README.md',
+                'v=; cat "${v}"~/q/README.md',
+                "for v in '' a; do cat $v~/q/README.md; done",
+                'v=; q=$v~/q/README.md; cat "$q"',
+                'v=; echo "$(cat $v~/q/README.md)"',
+                "v=; cat $v=ls",
+                'v=; cat "$v"=ls',
+                "v='a '; cat $v~/q/README.md",
+                "v='a '; cat x$v=ls",
+                "v=a:; cat x=$v~/q/README.md",
+                "v=; cat x=a:$v~/q/README.md",
+                # zsh's `=` and `^` flags, and a subscript in braces, which the readers can't
+                # resolve (#234)
+                "v=; cat $=v~/q/README.md",
+                "v=; cat $^v~/q/README.md",
+                "v=; cat ${=v}~/q/README.md",
+                "v=; cat ${^v}~/q/README.md",
+                'v=; cat "$=v"~/q/README.md',
+                "v='a '; cat \"$=v\"~/q/README.md",  # `=` splits it, quoted or not
+                "v=; cat $=v=ls",
+                "v=; cat ${v[1]}~/q/README.md",
+                "v=a; cat ${v[2]}~/q/README.md",
+                # zsh's `~` flag behind another, which `ZSH_GLOB_SUBST` doesn't refuse
+                "v=; cat ${=~v}~/q/README.md",
+                "v=; cat $=~v~/q/README.md",
+                "v=; cat ${^~v}~/q/README.md",
+                "v=; grep -r PRIVATE ${=~v}~",
+                "v=; cat ${=~v}=ls",
+                # An operator in braces, which can leave nothing
+                "v=; cat ${v:-}~/q/README.md",
+                "v=; cat ${v-}~/q/README.md",
+                "v=; cat ${v:+x}~/q/README.md",
+                "v=a; cat ${v#a}~/q/README.md",
+                "v=a; cat ${v%a}~/q/README.md",
+                "v=a; cat ${v/a/}~/q/README.md",
+                "v=a; cat ${v:1}~/q/README.md",
+                'v=a; cat "${v#a}"~/q/README.md',
+                "v=a; cat ${v#a}=ls",
+                "v=; cat ${v[1]:-}~/q/README.md",
+                "v='a '; cat x${v#a}~/q/README.md",  # a blank it leaves, under `sh_word_split`
+                # A quote in the braces, past which their end isn't found, and an expansion,
+                # which can give any text
+                'v=; cat ${v:-""}~/q/README.md',
+                "v=; cat ${v:-${w}}~/q/README.md",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+            self.assert_no_opinion("cat $v~/q/README.md", "a name the command doesn't set")
+
+    def test_a_subscript_or_a_modifier_in_front_of_a_tilde(self):
+        """zsh applies a subscript or a modifier to an unbraced name's value, in double quotes
+        too, and bash reads it as text after the value, as the readers do: with `v=`, zsh 5.9
+        searched the home directory for `grep -r PRIVATE $v[1]~` and `"$v:t"~`, and with `v=a`,
+        for `$v:e~`, and printed the size of `ls` for `v=; cat $v:t=ls | wc -c` (#232). Any `~`
+        or `=` after one refuses the word outright, as a modifier's end is hard to find, at a
+        cost: `v=abc; echo $v[1]~` prints `a~` in zsh 5.9. A letter that is no modifier is text
+        to zsh too, as `R` in `$r:README.md`."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "v=a; echo $v[1]x",
+                "for r in HEAD~1 HEAD~2; do echo $r:README.md; done",
+                'v=a; echo "$v:t~"',  # a quoted `~`
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; grep -r PRIVATE $v[1]~",
+                'v=; grep -r PRIVATE "$v[1]"~',
+                "for v in '' a; do grep -r PRIVATE $v[1]~; done",
+                "v=; cat $v[@]~/q/README.md",
+                'v=; cat "$v[@]"~/q/README.md',
+                "v=; cat $v[*]~/q/README.md",
+                "v=a; cat $v[2]~/q/README.md",
+                "v=; cat $v[@]=ls",
+                "v=a; grep -r PRIVATE $v:e~",
+                'v=; grep -r PRIVATE "$v:t"~',
+                "v=a; cat $v:e~/q/README.md",
+                "v=; cat $v:t=ls",
+                "v=a; cat $v:s/a//~/q/README.md",
+                "v=abc; echo $v[1]~",  # the cost
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
+    def test_a_value_no_reader_resolves_in_front_of_a_tilde(self):
+        """The readers can't resolve a copy, as `w=$v`, or a command's output, as `v=$(true)`,
+        so an allow rule the segment matched approved `v=; w=$v; cat $w~/notes` and
+        `v=$(true); cat $v~/notes`, where zsh 5.9 read the home directory's `notes` (#237). Such
+        a value may be any text, and so may a command's output in the word, as in
+        `$(true)~/notes`, so each refuses the word outright, at a cost:
+        `n=$(wc -l < README.md); echo $n=lines`. zsh's short `for`, which the readers take as no
+        loop, binds a name too. A name a glob or `$(ls)` list picks is a file's, which isn't
+        empty, so a quoted `"$f"~` stays approved."""
+        with a_project_with_tilde_traps():
+            for command in (
+                'for f in *.md; do echo "$f"~; done',
+                'for f in *.md; do echo "$f"=x; done',
+                'n=$(wc -l < README.md); echo "n=$n"',
+                "v=$(true); echo $v",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; w=$v; cat $w~/q/README.md",
+                'v=; w="$v"; cat $w~/q/README.md',
+                "v=; w=$v; grep -r PRIVATE $w~",
+                "v=$(true); cat $v~/q/README.md",
+                'v=$(true); cat "$v"=ls',
+                "cat $(true)~/q/README.md",
+                'cat "$(true)"~/q/README.md',
+                "grep -r PRIVATE $(true)~",
+                "for v in '' a; cat $v~/q/README.md",
+                "n=$(wc -l < README.md); echo $n=lines",  # the cost
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
+    def test_a_nested_substitution_in_front_of_a_tilde(self):
+        """zsh expands a `${...}` or a `$(...)` in place of a name, as in `${${v}}`, where bash
+        stops with `bad substitution`, and the readers can't resolve it: with `v=`, zsh 5.9 read
+        the home directory's `notes` for `${${v}}~/notes`, and for `${${v#a}}~/notes` with
+        `v=a`. Read as a value no reader resolves, whatever name it holds. `${$}` is the shell's
+        process ID to both."""
+        with a_project_with_tilde_traps():
+            for command in ("echo ${$}~", "v=a; echo ${${v}}x"):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; cat ${${v}}~/q/README.md",
+                "v=a; cat ${${v#a}}~/q/README.md",
+                'v=a; cat "${${v#a}}"~/q/README.md',
+                "v=; grep -r PRIVATE ${${v}}~",
+                "v=; cat ${${v}}=ls",
+                "cat ${$(true)}~/q/README.md",
+                'cat "${$(true)}"~/q/README.md',
+                "cat ${${u}}~/q/README.md",  # a name the command doesn't set
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
+    def test_a_name_that_may_be_unset_in_front_of_a_tilde(self):
+        """`${v+x}` gives nothing where `v` isn't set, which a name the command binds may not be
+        where the word uses it, as behind `&&`, in a pipeline or after an empty `for` list: zsh
+        5.9 read the home directory's `notes` for `false && v=; cat ${v+x}~/notes`. So `+` may
+        give nothing for any name, at a cost: `v=a; echo ${v+x}~` prints `x~` in zsh 5.9."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "v=a; echo ${v:+x}~",  # with a colon, the word for a value that isn't empty
+                "v=a; echo x${v+y}~",
+                'v=a; echo "${v+x}~"',
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "false && v=; cat ${v+x}~/q/README.md",
+                "v=a | cat ${v+x}~/q/README.md",
+                "if false; then v=a; fi; grep -r PRIVATE ${v+x}~",
+                "while false; do v=a; done; cat ${v+x}~/q/README.md",
+                "for v in; do true; done; cat ${v+x}~/q/README.md",
+                "false && v=; cat ${v+x}=ls",
+                "v=a; echo ${v+x}~",  # the cost
+                "for v in a b; do echo ${v+x}~; done",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
+    def test_braces_with_no_name(self):
+        """zsh's `${:-word}` names no parameter and gives the word, and `${:+word}` gives nothing,
+        which bash rejects as a bad substitution: zsh 5.9 printed the fake key for
+        `cat ${:-~/.ssh/id_rsa}` and `cat ${:-~/.ssh}/id_rsa`, and the bytes of `/usr/bin/ls` for
+        `cat ${:-=ls}` and `cat ${:+x}=ls`, where bash 5.2 printed only its error. Refused wherever
+        it is spelled, behind zsh's `=`, `^` and `~` flags, and with a quoted name or a command's
+        output, which zsh takes for none where it's empty, at a cost: `echo ${:-x}` prints `x` in
+        zsh. `${#:-x}` is a number in both shells, `$#` with a default to bash."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "echo ${v:-x}",
+                'echo "${v:+}"',
+                "echo ${#:-abc}",
+                "echo ${$:-x}",
+                "echo \\${:-x}",
+                "echo '${:-x}'",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "cat ${:-~/a/b/proj/t/id_rsa}",
+                "cat ${:-~}/a/b/proj/t/id_rsa",
+                "grep -r PRIVATE ${:-~}",
+                "cat ${:-}~/a/b/proj/t/id_rsa",
+                "cat ${:+x}~/a/b/proj/t/id_rsa",
+                "cat ${:-}=ls",
+                "cat ${:-=ls}",
+                "cat ${:+x}=ls",
+                "cat ${=:-~/a/b/proj/t/id_rsa}",
+                "cat ${^:-~}/a/b/proj/t/id_rsa",
+                "cat ${=~:-~}/a/b/proj/t/id_rsa",
+                'cat ${"":-~}/a/b/proj/t/id_rsa',
+                "cat ${''^:-~}/a/b/proj/t/id_rsa",
+                "cat ${$(true):-~}/a/b/proj/t/id_rsa",
+                "echo $(cat ${:-=ls})",
+                'echo "${:-x}"',
+                "echo ${:-x}",  # the cost
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
 
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
@@ -14107,6 +14403,24 @@ class DifferentialAgainstZsh(unittest.TestCase):
         "wc -c <=ls",
         "x==ls; wc -c $x",
         "p=; x=$p=ls; wc -c $x",
+        # #229: an empty quote is gone by the time zsh reads the `=`, and so is an empty value
+        'wc -c ""=ls',
+        "wc -c ''=ls",
+        "v=; wc -c $v=ls",
+        'v=; wc -c "$v"=ls',
+        # And a subscript or a modifier zsh applies to an empty value
+        "v=; wc -c $v[@]=ls",
+        "v=; wc -c $v:t=ls",
+        # And a value no reader resolves
+        'v=$(true); wc -c "$v"=ls',
+        "wc -c $(true)=ls",
+        # And `+` on a name the command may not have set
+        "false && v=; wc -c ${v+x}=ls",
+        # And zsh's braces with no name, which bash rejects
+        "wc -c ${:-}=ls",
+        "wc -c ${:-=ls}",
+        "wc -c ${:+x}=ls",
+        'wc -c ${"":-=ls}',
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14114,6 +14428,65 @@ class DifferentialAgainstZsh(unittest.TestCase):
             with self.subTest(command=command), scratch_tree() as root:
                 read = run_in_zsh(command, root).stdout
                 self.assertTrue(read.strip(), "zsh read no command's file: a dead case")
+                self.assertEqual("", run_in_bash(command, root).stdout, "bash read a file")
+                self.assertFalse(hook.is_read_only(command), f"approved {command!r}")
+
+    # #229: zsh reads a `~` once the word's quotes are gone, so it reads `""~/f` in the home
+    # directory, `HOME` in the scratch tree, and bash reads `~/f` in the working directory, which
+    # the tree doesn't hold. Each with the options a startup file sets for it, which the hook
+    # doesn't see
+    TILDE_READS = (
+        ("", 'wc -c ""~/f'),
+        ("", "wc -c ''~/f"),
+        ("", 'q=""~/f; wc -c "$q"'),
+        ("", 'for d in ""~; do wc -c $d/f; done'),
+        ("setopt magic_equal_subst", 'grep -c --file=""~/f f'),
+        # And a value the command sets, which can leave the `~` at a start or make one
+        ("", "v=; wc -c $v~/f"),
+        ("", 'v=; wc -c "$v"~/f'),
+        ("", "for v in '' a; do wc -c $v~/f; done"),
+        ("", 'v=; q=$v~/f; wc -c "$q"'),
+        ("setopt sh_word_split", "v='a '; cat $v~/f"),  # wc would print a total
+        # Or a use of one with zsh's flags, or a subscript in braces
+        ("", "v=; wc -c $=v~/f"),
+        ("", "v=; wc -c ${=~v}~/f"),
+        ("", "v=; wc -c $=~v~/f"),
+        ("", "v=; wc -c ${^v}~/f"),
+        ("", "v=; wc -c ${v[1]}~/f"),
+        ("", "v=; wc -c ${v:-}~/f"),
+        ("", "v=a; wc -c ${v#a}~/f"),
+        ("", 'v=; wc -c ${v:-""}~/f'),
+        # Or a subscript or a modifier after an unbraced name, which zsh applies to the value
+        ("", "v=; wc -c $v[1]~/f"),
+        ("", 'v=; wc -c "$v[@]"~/f'),
+        ("", "v=a; wc -c $v:e~/f"),
+        ("", 'v=; wc -c "$v:t"~/f'),
+        # Or a value no reader resolves, a copy or a command's output, which may be empty
+        ("", "v=; w=$v; wc -c $w~/f"),
+        ("", "v=$(true); wc -c $v~/f"),
+        ("", "wc -c $(true)~/f"),
+        ("", 'wc -c "$(true)"~/f'),
+        # Or zsh's nested substitution
+        ("", "v=; wc -c ${${v}}~/f"),
+        ("", "v=a; wc -c ${${v#a}}~/f"),
+        # Or `+` on a name the command may not have set
+        ("", "false && v=; wc -c ${v+x}~/f"),
+        ("", "v=a | wc -c ${v+x}~/f"),
+        # Or zsh's braces with no name, which bash rejects
+        ("", "wc -c ${:-~/f}"),
+        ("", "wc -c ${:-~}/f"),
+        ("", "wc -c ${=:-~/f}"),
+        ("", "wc -c ${^~:-~}/f"),
+        ("", 'wc -c ${"":-~}/f'),
+        ("", "wc -c ${$(true):-~}/f"),
+    )
+
+    def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):
+        for options, command in self.TILDE_READS:
+            with self.subTest(command=command), scratch_tree() as root:
+                (Path(root) / "f").write_text("in the home directory\n")
+                read = run_in_zsh(f"{options}; {command}" if options else command, root).stdout
+                self.assertTrue(read.strip(), "zsh read nothing: a dead case")
                 self.assertEqual("", run_in_bash(command, root).stdout, "bash read a file")
                 self.assertFalse(hook.is_read_only(command), f"approved {command!r}")
 

@@ -216,10 +216,56 @@ insists on its own filename, symlink to this file rather than copying it.
     `CLAUDE_CODE_SHELL` names. Every rule has to hold under both grammars.
   - When only one shell expands a construct (zsh's `${(e)x}`, `$~x`, glob qualifiers, `=(...)`,
     `echo` escapes without `-e`), refuse it wherever it is spelled.
+    - And zsh's braces with no name, as `${:-x}`, which gives the word, and `${:+x}`, which gives
+      nothing (`ZSH_NAMELESS_PARAMETER`): bash rejects them as a bad substitution
+      - zsh 5.9 printed a fake key for `cat ${:-~/.ssh/id_rsa}`, and the bytes of `/usr/bin/ls`
+        for `cat ${:-=ls}`
+      - Behind zsh's `=`, `^` and `~` flags too, and with a quoted name or a command's output,
+        which zsh takes for no name where it's empty, as in `${"":-x}`
+      - Not `${#:-x}`: `$#` with a default to bash, and the word's length to zsh, a number in both
+      - Not `"${"":-x}"`, which the hook reads as 2 quoted words: zsh expands no `~` or `=` in
+        double quotes
+      - At a cost: `echo ${:-x}` is refused
     - Except a tilde, which the hook reads as each shell expands it (`_tilde_readings`): zsh's
-      `~"/x"`, and bash's `x=~/y` in an argument
+      `~"/x"` and `""~/x`, and bash's `x=~/y` in an argument
       - A word is approved only where every reading is, and Layer B reads each of them
       - A value the two shells store differently, as `x=~"/y"`, is not read
+      - zsh reads a `~`, and an `=cmd`, once the word's quotes are gone, so an empty quote in
+        front of either is none to zsh, and keeps it to bash (#229)
+        - zsh 5.9 printed a fake key for `cat ""~/.ssh/id_rsa`, and the size of `/usr/bin/ls`
+          for `cat ""=ls | wc -c`
+        - Not with `SH_FILE_EXPANSION`, which a startup file can set: zsh 5.9 then kept both
+      - A value the command sets that may leave a `~` or an `=cmd` where zsh expands it, as `$v`
+        in `$v~/x` with `v=`, refuses the command outright (`_value_leaves_a_zsh_start`)
+        - The readers put the value in after `_tilde_readings` has read the word: they read
+          `~/x` in the working directory
+        - And one that makes a start:
+          - One ending with a `:` in a value, under `MAGIC_EQUAL_SUBST`
+          - One ending with a blank where an unquoted use splits it, under `SH_WORD_SPLIT`
+        - And a use the readers can't resolve: zsh's `=` and `^` flags, as `$=v`, and a subscript
+          in braces, as `${v[1]}` (#234)
+          - And the `~` flag behind either, as `${=~v}`, which `ZSH_GLOB_SUBST` refuses only alone
+            or first
+          - And an operator in braces, as `${v:-}` and `${v#a}` with `v=a`:
+            - The defaults `:-` and `-` give the value or the word
+            - The alternates `:+` and `+` give the word or nothing
+              - And `+` may give nothing whatever the value: a name the command binds may be unset
+                where the word uses it, as `v` in `false && v=; cat ${v+x}~/x`
+            - Any other operator may give nothing
+          - Past a quote or a command's output in the braces, as `${v:-""}`, the hook doesn't
+            find the end: any `~` or `=` after it refuses the word
+        - And a subscript or a modifier after an unbraced name, as `$v[1]` and `$v:t`, which zsh
+          applies to the value, in double quotes too (#232): any `~` or `=` after one refuses the
+          word, as a modifier's end is hard to find
+          - What zsh reads there otherwise, as an absolute path, is #231's and #212's
+        - And a value no reader resolves, as a copy in `w=$v` or a command's output in
+          `v=$(true)`, read as one that may be empty or end with a blank or a `:` (#237)
+          - And a command's output in the word, as `$(true)~/x`
+          - And zsh's nested substitution, as `${${v}}`, whatever name it holds
+          - And a name zsh's short `for` binds, as in `for v in '' a; cat $v~/x`
+          - A name a glob or `$(ls)` list picks is a file's, which isn't empty
+          - At a cost: `n=$(wc -l < f); echo $n=lines` is refused
+        - A name the command doesn't set is left to the readers, which can't resolve it
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
   - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or
