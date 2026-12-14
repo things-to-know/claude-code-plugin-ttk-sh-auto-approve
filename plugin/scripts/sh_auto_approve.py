@@ -10408,6 +10408,55 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
     return False
 
 
+# A name's use, as zsh reads it, for `_value_leaves_a_zsh_start`: `${name}` and `$name`, each
+# with zsh's `=` and `^` flags in front of the name, and `${name[...]}`, then the `}`, or none
+# where an operator follows, as in `${name:-x}`; then any other `$` form, as `TEXT_EXPANSION`
+# takes it
+ZSH_NAME_USE = re.compile(
+    r"\$(?:\{([=^]*)([A-Za-z_][A-Za-z0-9_]*)(\[[^]{}]*\])?(\}?)"
+    r"|([=^]*)([A-Za-z_][A-Za-z0-9_]*)|\{[^}]*\}|.?)"
+)
+
+
+# The operators bash's manual page names "Use Default Values", `:-` and `-`, which give the value or
+# the word, and "Use Alternate Value", `:+` and `+`, which give the word or nothing: `${v:-x}` gives
+# the value unless it's empty, and `${v-x}` unless it's unset, which a value the command sets isn't
+DEFAULT_OR_ALTERNATE_OPERATOR = re.compile(r"(:?)([-+])(.*)", re.DOTALL)
+
+
+def _operator_results(operand: str, held: list[str]) -> list[str] | None:
+    """What `${v<operand>}` can give with ``held`` the values of `v`, or None where it isn't read.
+
+    `:-` and `-` give the value or the word, `:+` and `+` the word or nothing. A word that holds
+    an expansion isn't read, and nor is any other operator: a trim, as `#a`, or an offset.
+    """
+    match = DEFAULT_OR_ALTERNATE_OPERATOR.fullmatch(operand)
+    if match is None or "$" in operand:
+        return None
+    colon, sign, word = match.groups()
+    if sign == "-":
+        return [one if one or not colon else word for one in held]
+    return [word if one or not colon else "" for one in held]
+
+
+def _braces_end(chunk: str, start: int) -> int | None:
+    """Where the expansion whose `${` is before ``start`` ends in ``chunk``, past its `}`.
+
+    None where its `}` isn't in ``chunk``, as for `${v:-"x"}`, whose quote ends the chunk.
+    """
+    depth, index = 1, start
+    while index < len(chunk):
+        if chunk.startswith("${", index):
+            depth, index = depth + 1, index + 2
+            continue
+        if chunk[index] == "}":
+            depth -= 1
+            if not depth:
+                return index + 1
+        index += 1
+    return None
+
+
 def _value_leaves_a_zsh_start(
     token: str, parts: list[tuple[str, str]], values: dict[str, list[str] | None]
 ) -> bool:
@@ -10426,6 +10475,16 @@ def _value_leaves_a_zsh_start(
     options. A value starts there after the word's first unquoted `=` past its start, and
     after each `:` since, quoted or not, as `_tilde_reading` reads it for zsh.
 
+    zsh's flags in front of a name, and a subscript inside its braces, leave a use of it, which
+    the readers can't resolve: `$=v`, `$^v`, `${=v}` and `${^v}` are uses of `v`, the `=`
+    splitting the value even in double quotes, and `${v[1]}` one that may be empty, or any one
+    character of the value. With `v=`, zsh 5.9 read the home directory's `x` for each of
+    `$=v~/x`, `$^v~/x` and `${v[1]}~/x` (#234). An operator in the braces can leave nothing too:
+    zsh 5.9 read the same for `${v:-}~/x`, and for `${v#a}~/x` with `v=a`. `_operator_results`
+    reads the defaults and the alternates, `:-`, `-`, `:+` and `+`, and any other operator may
+    give nothing. Past a quote or a command's output in the braces this doesn't find their end,
+    so any `~` or `=` after them counts, as for `${v:-""}~/x`.
+
     Only a name ``values`` holds values for counts: the readers take a name this module didn't
     read as a value they cannot resolve, as `cat $v~/x` reads it. An `=` counts at a word's
     start alone, with more after it: `_zsh_equals_expansion` refuses one in a value after any
@@ -10436,36 +10495,70 @@ def _value_leaves_a_zsh_start(
     word, value, bound = True, False, False
     # Whether the word's first `=` past its start opened a value, and whether a `:` starts one
     opened = colons = False
-    pieces: list[tuple[str, bool, str | None]] = []  # a character or a name, and its quoting
+    # A character or a name, its quoting, and how zsh reads the name: `=` splits the value, `[`
+    # takes one character of it, or none, `%` is an operator's, whose text `operands` holds, and
+    # `?` one whose end isn't found
+    pieces: list[tuple[str, bool, str | None, str]] = []
+    operands: dict[int, str] = {}
 
     def text(chunk: str, *, quoted: bool) -> None:
         index = 0
-        for match in TEXT_EXPANSION.finditer(chunk):
-            pieces.extend((char, quoted, None) for char in chunk[index : match.start()])
-            pieces.append(("", quoted, match.group(1) or match.group(2) or ""))
+        while (match := ZSH_NAME_USE.search(chunk, index)) is not None:
+            pieces.extend((char, quoted, None, "") for char in chunk[index : match.start()])
+            flags = (match.group(1) or match.group(5) or "") + ("[" if match.group(3) else "")
             index = match.end()
-        pieces.extend((char, quoted, None) for char in chunk[index:])
+            if match.group(2) is not None and not match.group(4):
+                end = _braces_end(chunk, index)
+                if end is None:
+                    flags, index = flags + "?", len(chunk)
+                else:
+                    flags, operands[len(pieces)], index = flags + "%", chunk[index : end - 1], end
+            pieces.append(("", quoted, match.group(2) or match.group(6) or "", flags))
+        pieces.extend((char, quoted, None, "") for char in chunk[index:])
 
     index = 0
     for match in PLACEHOLDER.finditer(token):
         text(token[index : match.start()], quoted=False)
         kind, content = parts[int(match.group(1))]
         if kind in RUNS_A_COMMAND:
-            pieces.append(("", True, ""))  # a command's output, which this module didn't read
+            pieces.append(("", True, "", ""))  # a command's output, which this module didn't read
         elif kind == DOUBLE_QUOTED:
             text(content, quoted=True)
         else:
-            pieces.extend((char, True, None) for char in content)
+            pieces.extend((char, True, None, "") for char in content)
         index = match.end()
     text(token[index:], quoted=False)
 
-    for position, (char, quoted, name) in enumerate(pieces):
+    for position, (char, quoted, name, flags) in enumerate(pieces):
         if name is not None:
             held = values.get(name) if name else None
             if held is None:
                 continue  # a value this module didn't read, which the readers read as such
+            if "?" in flags:
+                # An operator whose end isn't found: any `~` or `=` after it may be at a start
+                rest = pieces[position + 1 :]
+                if any(one in ("~", "=") and not inside for one, inside, *_ in rest):
+                    return True
+                word = value = bound = False
+                continue
             held = held or [""]
-            blank = not quoted and any(one[-1:] in FIELD_SEPARATORS for one in held)
+            if "[" in flags:
+                held = ["", *held, *(one for each in held for one in each)]
+            if "%" in flags:
+                # What an operator leaves: `_operator_results`, or else what may be empty, and
+                # ends with a character of the value or of the operator's own text, unless that
+                # text holds an expansion, which can give any text
+                operand = operands[position]
+                results = _operator_results(operand, held)
+                if results is not None:
+                    held = results
+                elif "$" in operand:
+                    held = ["", " ", ":"]
+                else:
+                    held = ["", *held, *(one for each in (*held, operand) for one in each)]
+            blank = (not quoted or "=" in flags) and any(
+                one[-1:] in FIELD_SEPARATORS for one in held
+            )
             colon = colons and any(one.endswith(":") for one in held)
             word = (word and "" in held) or blank
             value = (value and "" in held) or colon

@@ -232,6 +232,14 @@ insists on its own filename, symlink to this file rather than copying it.
         - And one that makes a start:
           - One ending with a `:` in a value, under `MAGIC_EQUAL_SUBST`
           - One ending with a blank where an unquoted use splits it, under `SH_WORD_SPLIT`
+        - And a use the readers can't resolve: zsh's `=` and `^` flags, as `$=v`, and a subscript
+          in braces, as `${v[1]}` (#234)
+          - And an operator in braces, as `${v:-}` and `${v#a}` with `v=a`:
+            - The defaults `:-` and `-` give the value or the word
+            - The alternates `:+` and `+` give the word or nothing
+            - Any other operator may give nothing
+          - Past a quote or a command's output in the braces, as `${v:-""}`, the hook doesn't
+            find the end: any `~` or `=` after it refuses the word
         - A name the command doesn't set is left to the readers, which can't resolve it
         - So is a name the readers take as unread, as one zsh's short `for` binds in
           `for v in '' a; cat $v~/x`

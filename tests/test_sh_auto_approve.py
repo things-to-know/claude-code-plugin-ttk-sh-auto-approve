@@ -9214,7 +9214,12 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
         reads under `magic_equal_subst`, and one that ends with a blank where an unquoted `$v`
         splits it, under `sh_word_split`; zsh 5.9 read `<home>/notes` for `v='a '; cat $v~/notes`
         with the option set. Refused outright, as `=ls` is. A name the command doesn't set is
-        one the readers can't resolve."""
+        one the readers can't resolve. So are zsh's `$=v`, `$^v`, `${=v}`, `${^v}` and `${v[1]}`,
+        which are uses of `v` all the same: with `v=`, zsh 5.9 read the home directory's `notes`
+        for each of them followed by `~/notes`, and `$=v` splits `v='a '` in double quotes too
+        (#234). And an operator in the braces, which can leave nothing: zsh 5.9 read the same for
+        `v=; cat ${v:-}~/notes`, `v=a; cat ${v#a}~/notes` and `v=; cat ${v:-""}~/notes`. A default
+        gives the value or the word, so `v=a; echo ${v:-x}~` prints `a~`."""
         with a_project_with_tilde_traps():
             for command in (
                 "v=a; cat $v~/q/README.md",
@@ -9225,6 +9230,15 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 "v=; cat '~'$v/q/README.md",
                 "v=; echo $v=",  # an `=` on its own
                 "for n in a b; do echo $n=1; done",
+                "v=a; echo $=v~",  # a value that can't be empty, with zsh's flag
+                "for v in a b; do echo ${=v}~; done",
+                "v=; echo x${v[1]}~",
+                'v=; echo "${v[1]}~"',
+                "v=a; echo ${v:-x}~",  # the value, which isn't empty
+                'v=; echo "${v:-x}"~',  # the word
+                "n=1; echo ${n:-0}=x",
+                "v=a; echo x${v#a}~",
+                'v=a; echo "x${v#a}"~',
             ):
                 with self.subTest(command=command):
                     self.assert_allowed(command, "the control")
@@ -9241,6 +9255,33 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 "v='a '; cat x$v=ls",
                 "v=a:; cat x=$v~/q/README.md",
                 "v=; cat x=a:$v~/q/README.md",
+                # zsh's `=` and `^` flags, and a subscript in braces, which the readers can't
+                # resolve (#234)
+                "v=; cat $=v~/q/README.md",
+                "v=; cat $^v~/q/README.md",
+                "v=; cat ${=v}~/q/README.md",
+                "v=; cat ${^v}~/q/README.md",
+                'v=; cat "$=v"~/q/README.md',
+                "v='a '; cat \"$=v\"~/q/README.md",  # `=` splits it, quoted or not
+                "v=; cat $=v=ls",
+                "v=; cat ${v[1]}~/q/README.md",
+                "v=a; cat ${v[2]}~/q/README.md",
+                # An operator in braces, which can leave nothing
+                "v=; cat ${v:-}~/q/README.md",
+                "v=; cat ${v-}~/q/README.md",
+                "v=; cat ${v:+x}~/q/README.md",
+                "v=a; cat ${v#a}~/q/README.md",
+                "v=a; cat ${v%a}~/q/README.md",
+                "v=a; cat ${v/a/}~/q/README.md",
+                "v=a; cat ${v:1}~/q/README.md",
+                'v=a; cat "${v#a}"~/q/README.md',
+                "v=a; cat ${v#a}=ls",
+                "v=; cat ${v[1]:-}~/q/README.md",
+                "v='a '; cat x${v#a}~/q/README.md",  # a blank it leaves, under `sh_word_split`
+                # A quote in the braces, past which their end isn't found, and an expansion,
+                # which can give any text
+                'v=; cat ${v:-""}~/q/README.md',
+                "v=; cat ${v:-${w}}~/q/README.md",
             ):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
@@ -14226,6 +14267,13 @@ class DifferentialAgainstZsh(unittest.TestCase):
         ("", "for v in '' a; do wc -c $v~/f; done"),
         ("", 'v=; q=$v~/f; wc -c "$q"'),
         ("setopt sh_word_split", "v='a '; cat $v~/f"),  # wc would print a total
+        # Or a use of one with zsh's flags, or a subscript in braces
+        ("", "v=; wc -c $=v~/f"),
+        ("", "v=; wc -c ${^v}~/f"),
+        ("", "v=; wc -c ${v[1]}~/f"),
+        ("", "v=; wc -c ${v:-}~/f"),
+        ("", "v=a; wc -c ${v#a}~/f"),
+        ("", 'v=; wc -c ${v:-""}~/f'),
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):
