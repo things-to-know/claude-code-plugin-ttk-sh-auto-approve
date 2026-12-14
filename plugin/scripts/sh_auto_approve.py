@@ -10408,6 +10408,86 @@ def _zsh_equals_expansion(token: str, parts: list[tuple[str, str]]) -> bool:
     return False
 
 
+def _value_leaves_a_zsh_start(
+    token: str, parts: list[tuple[str, str]], values: dict[str, list[str] | None]
+) -> bool:
+    """Whether a value this command sets may put a `~`, or an `=cmd`, where zsh expands it.
+
+    zsh expands both after the word's expansions, `_tilde_reading`, so with only empty text in
+    front of one since the word's start, it reads it there: with `v=`, zsh 5.9 read `$v~/x` and
+    `"$v"~/x` as the home directory's `x`, and `$v=ls` as the path of `ls`, where bash 5.2 kept
+    each (#229). The readers put a value the command sets in its place only after
+    `_tilde_readings` has read the word, so they read `~/x` in the working directory.
+
+    A value can make the start too: one that ends with a `:` in a value, as `$v` in `q=x$v~/y`
+    with `v=a:`, which zsh 5.9 expanded in an assignment and under `MAGIC_EQUAL_SUBST`, and one
+    that ends with a blank in an unquoted use, as `$v~/x` with `v='a '`, which zsh 5.9 split
+    into `a` and the home directory's `x` under `SH_WORD_SPLIT`. A startup file can set both
+    options. A value starts there after the word's first unquoted `=` past its start, and
+    after each `:` since, quoted or not, as `_tilde_reading` reads it for zsh.
+
+    Only a name ``values`` holds values for counts: the readers take a name this module didn't
+    read as a value they cannot resolve, as `cat $v~/x` reads it. An `=` counts at a word's
+    start alone, with more after it: `_zsh_equals_expansion` refuses one in a value after any
+    expansion.
+    """
+    # Whether a word or a value may start here, with only empty text since, and whether a value
+    # this command sets stands in that text
+    word, value, bound = True, False, False
+    # Whether the word's first `=` past its start opened a value, and whether a `:` starts one
+    opened = colons = False
+    pieces: list[tuple[str, bool, str | None]] = []  # a character or a name, and its quoting
+
+    def text(chunk: str, *, quoted: bool) -> None:
+        index = 0
+        for match in TEXT_EXPANSION.finditer(chunk):
+            pieces.extend((char, quoted, None) for char in chunk[index : match.start()])
+            pieces.append(("", quoted, match.group(1) or match.group(2) or ""))
+            index = match.end()
+        pieces.extend((char, quoted, None) for char in chunk[index:])
+
+    index = 0
+    for match in PLACEHOLDER.finditer(token):
+        text(token[index : match.start()], quoted=False)
+        kind, content = parts[int(match.group(1))]
+        if kind in RUNS_A_COMMAND:
+            pieces.append(("", True, ""))  # a command's output, which this module didn't read
+        elif kind == DOUBLE_QUOTED:
+            text(content, quoted=True)
+        else:
+            pieces.extend((char, True, None) for char in content)
+        index = match.end()
+    text(token[index:], quoted=False)
+
+    for position, (char, quoted, name) in enumerate(pieces):
+        if name is not None:
+            held = values.get(name) if name else None
+            if held is None:
+                continue  # a value this module didn't read, which the readers read as such
+            held = held or [""]
+            blank = not quoted and any(one[-1:] in FIELD_SEPARATORS for one in held)
+            colon = colons and any(one.endswith(":") for one in held)
+            word = (word and "" in held) or blank
+            value = (value and "" in held) or colon
+            bound = word or value
+            if blank:
+                opened = False  # a word of its own, whose first `=` opens a value
+            continue
+        if not quoted and bound:
+            if char == "~" and (word or value):
+                return True
+            if char == "=" and word and position + 1 < len(pieces):
+                return True
+        if char == "=" and not quoted and not opened and position:
+            opened = colons = value = True
+            word = bound = False
+        elif char == ":" and colons:
+            value, word, bound = True, False, False
+        else:
+            word = value = bound = False
+    return False
+
+
 def _input_target(target: str, parts: list[tuple[str, str]]) -> str | None:
     """The file ``< target`` reads, when the operator wrote it out, not the shell; else None.
 
@@ -10769,6 +10849,15 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
             known_values[name] = None
         else:
             known_values[name] = [*values, *known_values[name]]
+
+    # Each reader puts a value the command sets in its place, which can leave a `~` or an `=cmd`
+    # where zsh expands it, after `_tilde_readings` and `_zsh_equals_expansion` read the word
+    for line in reduced.split("\n"):
+        for token in _tokenize(line):
+            if _value_leaves_a_zsh_start(token, parts, known_values):
+                raise NotReadOnly(
+                    f"a value may leave a `~` or `=` zsh expands: {_expand(token, parts)}"
+                )
 
     # Loop variables whose `in` list is all literal non-flag words, with the values the command
     # sets in place. Collected across every segment first, because the header that binds a name

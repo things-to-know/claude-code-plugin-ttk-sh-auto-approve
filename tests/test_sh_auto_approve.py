@@ -9206,6 +9206,46 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused(command)
 
+    def test_a_value_the_command_sets_in_front_of_a_tilde(self):
+        """The readers put a value the command sets in its place after the word's tildes are
+        read, so with `v=` they read `$v~/x` as `~/x` in the working directory, where zsh 5.9 read
+        the home directory's `x`, and `$v=ls` as a file `=ls`, where zsh read the path of `ls`
+        (#229). A value can make the start too: one that ends with a `:` in a value, which zsh
+        reads under `magic_equal_subst`, and one that ends with a blank where an unquoted `$v`
+        splits it, under `sh_word_split`; zsh 5.9 read `<home>/notes` for `v='a '; cat $v~/notes`
+        with the option set. Refused outright, as `=ls` is. A name the command doesn't set is
+        one the readers can't resolve."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "v=a; cat $v~/q/README.md",
+                'for v in a b; do cat "$v"~/q/README.md; done',
+                "v='a '; cat \"$v\"~/q/README.md",  # quoted, so not split
+                "v=a; cat x=$v~/q/README.md",
+                "v=; cat a$v~/q/README.md",
+                "v=; cat '~'$v/q/README.md",
+                "v=; echo $v=",  # an `=` on its own
+                "for n in a b; do echo $n=1; done",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; cat $v~/q/README.md",
+                'v=; cat "$v"~/q/README.md',
+                'v=; cat "${v}"~/q/README.md',
+                "for v in '' a; do cat $v~/q/README.md; done",
+                'v=; q=$v~/q/README.md; cat "$q"',
+                'v=; echo "$(cat $v~/q/README.md)"',
+                "v=; cat $v=ls",
+                'v=; cat "$v"=ls',
+                "v='a '; cat $v~/q/README.md",
+                "v='a '; cat x$v=ls",
+                "v=a:; cat x=$v~/q/README.md",
+                "v=; cat x=a:$v~/q/README.md",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+            self.assert_no_opinion("cat $v~/q/README.md", "a name the command doesn't set")
+
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
             self.assert_allowed('f=~/a/b/proj/README.md; cat "$f"', "the control")
@@ -14155,9 +14195,11 @@ class DifferentialAgainstZsh(unittest.TestCase):
         "wc -c <=ls",
         "x==ls; wc -c $x",
         "p=; x=$p=ls; wc -c $x",
-        # #229: an empty quote is gone by the time zsh reads the `=`
+        # #229: an empty quote is gone by the time zsh reads the `=`, and so is an empty value
         'wc -c ""=ls',
         "wc -c ''=ls",
+        "v=; wc -c $v=ls",
+        'v=; wc -c "$v"=ls',
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14178,6 +14220,12 @@ class DifferentialAgainstZsh(unittest.TestCase):
         ("", 'q=""~/f; wc -c "$q"'),
         ("", 'for d in ""~; do wc -c $d/f; done'),
         ("setopt magic_equal_subst", 'grep -c --file=""~/f f'),
+        # And a value the command sets, which can leave the `~` at a start or make one
+        ("", "v=; wc -c $v~/f"),
+        ("", 'v=; wc -c "$v"~/f'),
+        ("", "for v in '' a; do wc -c $v~/f; done"),
+        ("", 'v=; q=$v~/f; wc -c "$q"'),
+        ("setopt sh_word_split", "v='a '; cat $v~/f"),  # wc would print a total
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):

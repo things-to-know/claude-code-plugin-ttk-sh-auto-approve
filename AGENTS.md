@@ -225,6 +225,16 @@ insists on its own filename, symlink to this file rather than copying it.
         - zsh 5.9 printed a fake key for `cat ""~/.ssh/id_rsa`, and the size of `/usr/bin/ls`
           for `cat ""=ls | wc -c`
         - Not with `SH_FILE_EXPANSION`, which a startup file can set: zsh 5.9 then kept both
+      - A value the command sets that may leave a `~` or an `=cmd` where zsh expands it, as `$v`
+        in `$v~/x` with `v=`, refuses the command outright (`_value_leaves_a_zsh_start`)
+        - The readers put the value in after `_tilde_readings` has read the word: they read
+          `~/x` in the working directory
+        - And one that makes a start:
+          - One ending with a `:` in a value, under `MAGIC_EQUAL_SUBST`
+          - One ending with a blank where an unquoted use splits it, under `SH_WORD_SPLIT`
+        - A name the command doesn't set is left to the readers, which can't resolve it
+        - So is a name the readers take as unread, as one zsh's short `for` binds in
+          `for v in '' a; cat $v~/x`
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
   - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or
