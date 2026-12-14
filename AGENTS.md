@@ -240,6 +240,10 @@ insists on its own filename, symlink to this file rather than copying it.
             - Any other operator may give nothing
           - Past a quote or a command's output in the braces, as `${v:-""}`, the hook doesn't
             find the end: any `~` or `=` after it refuses the word
+        - And a subscript or a modifier after an unbraced name, as `$v[1]` and `$v:t`, which zsh
+          applies to the value, in double quotes too (#232): any `~` or `=` after one refuses the
+          word, as a modifier's end is hard to find
+          - What zsh reads there otherwise, as an absolute path, is #231's and #212's
         - A name the command doesn't set is left to the readers, which can't resolve it
         - So is a name the readers take as unread, as one zsh's short `for` binds in
           `for v in '' a; cat $v~/x`

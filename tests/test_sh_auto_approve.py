@@ -9287,6 +9287,41 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                     self.assert_refused_outright(command)
             self.assert_no_opinion("cat $v~/q/README.md", "a name the command doesn't set")
 
+    def test_a_subscript_or_a_modifier_in_front_of_a_tilde(self):
+        """zsh applies a subscript or a modifier to an unbraced name's value, in double quotes
+        too, and bash reads it as text after the value, as the readers do: with `v=`, zsh 5.9
+        searched the home directory for `grep -r PRIVATE $v[1]~` and `"$v:t"~`, and with `v=a`,
+        for `$v:e~`, and printed the size of `ls` for `v=; cat $v:t=ls | wc -c` (#232). Any `~`
+        or `=` after one refuses the word outright, as a modifier's end is hard to find, at a
+        cost: `v=abc; echo $v[1]~` prints `a~` in zsh 5.9. A letter that is no modifier is text
+        to zsh too, as `R` in `$r:README.md`."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "v=a; echo $v[1]x",
+                "for r in HEAD~1 HEAD~2; do echo $r:README.md; done",
+                'v=a; echo "$v:t~"',  # a quoted `~`
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "v=; grep -r PRIVATE $v[1]~",
+                'v=; grep -r PRIVATE "$v[1]"~',
+                "for v in '' a; do grep -r PRIVATE $v[1]~; done",
+                "v=; cat $v[@]~/q/README.md",
+                'v=; cat "$v[@]"~/q/README.md',
+                "v=; cat $v[*]~/q/README.md",
+                "v=a; cat $v[2]~/q/README.md",
+                "v=; cat $v[@]=ls",
+                "v=a; grep -r PRIVATE $v:e~",
+                'v=; grep -r PRIVATE "$v:t"~',
+                "v=a; cat $v:e~/q/README.md",
+                "v=; cat $v:t=ls",
+                "v=a; cat $v:s/a//~/q/README.md",
+                "v=abc; echo $v[1]~",  # the cost
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
             self.assert_allowed('f=~/a/b/proj/README.md; cat "$f"', "the control")
@@ -14241,6 +14276,9 @@ class DifferentialAgainstZsh(unittest.TestCase):
         "wc -c ''=ls",
         "v=; wc -c $v=ls",
         'v=; wc -c "$v"=ls',
+        # And a subscript or a modifier zsh applies to an empty value
+        "v=; wc -c $v[@]=ls",
+        "v=; wc -c $v:t=ls",
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14274,6 +14312,11 @@ class DifferentialAgainstZsh(unittest.TestCase):
         ("", "v=; wc -c ${v:-}~/f"),
         ("", "v=a; wc -c ${v#a}~/f"),
         ("", 'v=; wc -c ${v:-""}~/f'),
+        # Or a subscript or a modifier after an unbraced name, which zsh applies to the value
+        ("", "v=; wc -c $v[1]~/f"),
+        ("", 'v=; wc -c "$v[@]"~/f'),
+        ("", "v=a; wc -c $v:e~/f"),
+        ("", 'v=; wc -c "$v:t"~/f'),
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):

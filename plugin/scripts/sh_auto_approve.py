@@ -10417,6 +10417,10 @@ ZSH_NAME_USE = re.compile(
     r"|([=^]*)([A-Za-z_][A-Za-z0-9_]*)|\{[^}]*\}|.?)"
 )
 
+# What zsh reads after an unbraced name, where bash reads text: a subscript, and a modifier, the
+# letters zsh's manual lists, as in `$v[1]` and `$v:t`. `$r:README.md` is text to zsh too.
+ZSH_UNBRACED_SUFFIX = re.compile(r"\[|:[aAcefFghlpPqQrsStuwWx&]")
+
 
 # The operators bash's manual page names "Use Default Values", `:-` and `-`, which give the value or
 # the word, and "Use Alternate Value", `:+` and `+`, which give the word or nothing: `${v:-x}` gives
@@ -10485,6 +10489,12 @@ def _value_leaves_a_zsh_start(
     give nothing. Past a quote or a command's output in the braces this doesn't find their end,
     so any `~` or `=` after them counts, as for `${v:-""}~/x`.
 
+    zsh applies a subscript or a modifier after an unbraced name too, `ZSH_UNBRACED_SUFFIX`, in
+    double quotes as well, and bash reads it as text: with `v=`, zsh 5.9 read the home
+    directory for `$v[1]~` and `"$v:t"~`, and with `v=a`, for `$v:e~` (#232). A modifier's end is
+    hard to find, as in `$v:s/a//`, so any `~` or `=` after either counts, as after an operator
+    whose end isn't found.
+
     Only a name ``values`` holds values for counts: the readers take a name this module didn't
     read as a value they cannot resolve, as `cat $v~/x` reads it. An `=` counts at a word's
     start alone, with more after it: `_zsh_equals_expansion` refuses one in a value after any
@@ -10497,7 +10507,7 @@ def _value_leaves_a_zsh_start(
     opened = colons = False
     # A character or a name, its quoting, and how zsh reads the name: `=` splits the value, `[`
     # takes one character of it, or none, `%` is an operator's, whose text `operands` holds, and
-    # `?` one whose end isn't found
+    # `?` an operator, a subscript or a modifier whose end isn't found
     pieces: list[tuple[str, bool, str | None, str]] = []
     operands: dict[int, str] = {}
 
@@ -10513,6 +10523,8 @@ def _value_leaves_a_zsh_start(
                     flags, index = flags + "?", len(chunk)
                 else:
                     flags, operands[len(pieces)], index = flags + "%", chunk[index : end - 1], end
+            elif match.group(6) is not None and ZSH_UNBRACED_SUFFIX.match(chunk, index):
+                flags += "?"  # whose end this doesn't find: its text stays in the pieces after
             pieces.append(("", quoted, match.group(2) or match.group(6) or "", flags))
         pieces.extend((char, quoted, None, "") for char in chunk[index:])
 
@@ -10535,7 +10547,7 @@ def _value_leaves_a_zsh_start(
             if held is None:
                 continue  # a value this module didn't read, which the readers read as such
             if "?" in flags:
-                # An operator whose end isn't found: any `~` or `=` after it may be at a start
+                # A suffix whose end isn't found: any `~` or `=` after it may be at a start
                 rest = pieces[position + 1 :]
                 if any(one in ("~", "=") and not inside for one, inside, *_ in rest):
                     return True
