@@ -9387,6 +9387,32 @@ class ReadsATildeAsEachShellExpandsIt(Verdicts, unittest.TestCase):
                 with self.subTest(command=command):
                     self.assert_refused_outright(command)
 
+    def test_a_name_that_may_be_unset_in_front_of_a_tilde(self):
+        """`${v+x}` gives nothing where `v` isn't set, which a name the command binds may not be
+        where the word uses it, as behind `&&`, in a pipeline or after an empty `for` list: zsh
+        5.9 read the home directory's `notes` for `false && v=; cat ${v+x}~/notes`. So `+` may
+        give nothing for any name, at a cost: `v=a; echo ${v+x}~` prints `x~` in zsh 5.9."""
+        with a_project_with_tilde_traps():
+            for command in (
+                "v=a; echo ${v:+x}~",  # with a colon, the word for a value that isn't empty
+                "v=a; echo x${v+y}~",
+                'v=a; echo "${v+x}~"',
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the control")
+            for command in (
+                "false && v=; cat ${v+x}~/q/README.md",
+                "v=a | cat ${v+x}~/q/README.md",
+                "if false; then v=a; fi; grep -r PRIVATE ${v+x}~",
+                "while false; do v=a; done; cat ${v+x}~/q/README.md",
+                "for v in; do true; done; cat ${v+x}~/q/README.md",
+                "false && v=; cat ${v+x}=ls",
+                "v=a; echo ${v+x}~",  # the cost
+                "for v in a b; do echo ${v+x}~; done",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
     def test_an_assignment_the_shells_store_differently_is_not_read(self):
         with a_project_with_tilde_traps():
             self.assert_allowed('f=~/a/b/proj/README.md; cat "$f"', "the control")
@@ -14347,6 +14373,8 @@ class DifferentialAgainstZsh(unittest.TestCase):
         # And a value no reader resolves
         'v=$(true); wc -c "$v"=ls',
         "wc -c $(true)=ls",
+        # And `+` on a name the command may not have set
+        "false && v=; wc -c ${v+x}=ls",
     )
 
     def test_a_word_zsh_replaces_with_a_commands_path(self):
@@ -14395,6 +14423,9 @@ class DifferentialAgainstZsh(unittest.TestCase):
         # Or zsh's nested substitution
         ("", "v=; wc -c ${${v}}~/f"),
         ("", "v=a; wc -c ${${v#a}}~/f"),
+        # Or `+` on a name the command may not have set
+        ("", "false && v=; wc -c ${v+x}~/f"),
+        ("", "v=a | wc -c ${v+x}~/f"),
     )
 
     def test_a_tilde_zsh_reads_once_the_quotes_are_gone(self):

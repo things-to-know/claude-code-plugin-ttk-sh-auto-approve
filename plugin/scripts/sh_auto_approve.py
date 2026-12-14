@@ -10426,7 +10426,7 @@ ZSH_UNBRACED_SUFFIX = re.compile(r"\[|:[aAcefFghlpPqQrsStuwWx&]")
 
 # The operators bash's manual page names "Use Default Values", `:-` and `-`, which give the value or
 # the word, and "Use Alternate Value", `:+` and `+`, which give the word or nothing: `${v:-x}` gives
-# the value unless it's empty, and `${v-x}` unless it's unset, which a value the command sets isn't
+# the value unless it's empty, and `${v-x}` unless it's unset
 DEFAULT_OR_ALTERNATE_OPERATOR = re.compile(r"(:?)([-+])(.*)", re.DOTALL)
 
 
@@ -10435,6 +10435,10 @@ def _operator_results(operand: str, held: list[str]) -> list[str] | None:
 
     `:-` and `-` give the value or the word, `:+` and `+` the word or nothing. A word that holds
     an expansion isn't read, and nor is any other operator: a trim, as `#a`, or an offset.
+
+    `+` gives nothing where the name isn't set, which a name the command binds may not be where
+    the word uses it: zsh 5.9 read the home directory's `notes` for
+    `false && v=; cat ${v+x}~/notes`. So it may give nothing for any name.
     """
     match = DEFAULT_OR_ALTERNATE_OPERATOR.fullmatch(operand)
     if match is None or "$" in operand:
@@ -10442,7 +10446,8 @@ def _operator_results(operand: str, held: list[str]) -> list[str] | None:
     colon, sign, word = match.groups()
     if sign == "-":
         return [one if one or not colon else word for one in held]
-    return [word if one or not colon else "" for one in held]
+    results = [word if one or not colon else "" for one in held]
+    return results if colon else ["", *results]
 
 
 def _braces_end(chunk: str, start: int) -> int | None:

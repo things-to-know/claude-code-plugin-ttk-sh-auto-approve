@@ -239,6 +239,8 @@ insists on its own filename, symlink to this file rather than copying it.
           - And an operator in braces, as `${v:-}` and `${v#a}` with `v=a`:
             - The defaults `:-` and `-` give the value or the word
             - The alternates `:+` and `+` give the word or nothing
+              - And `+` may give nothing whatever the value: a name the command binds may be unset
+                where the word uses it, as `v` in `false && v=; cat ${v+x}~/x`
             - Any other operator may give nothing
           - Past a quote or a command's output in the braces, as `${v:-""}`, the hook doesn't
             find the end: any `~` or `=` after it refuses the word
