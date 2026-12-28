@@ -65,9 +65,9 @@ from a command that prompted in a real session.
           RefusesReadsOutsideTheWorkingDirectories, ReadsWhereAReadRuleAllows,
           ResolvesThroughALinkTheCommandMakes, RefusesALinkARecursiveReadFollows,
           RefusesACredentialStoreAWildcardOrABaseReaches, ReadsWhatAWildcardMatches,
-          ReadsAValueOnlyWhereTheShellHoldsIt, ReadsATildeAsEachShellExpandsIt,
-          RefusesAScratchPathThroughALinkOut, ApprovesAMkdirOrTouchInTheScratchpad,
-          RefusesEgressThroughAnApprovedProgram
+          ReadsAValueOnlyWhereTheShellHoldsIt, ReadsABindingThatStartsABody,
+          ReadsATildeAsEachShellExpandsIt, RefusesAScratchPathThroughALinkOut,
+          ApprovesAMkdirOrTouchInTheScratchpad, RefusesEgressThroughAnApprovedProgram
      9  Program identity, environment, and session state
           RefusesControlOfTheEnvironmentAndTheProgram, StripsTheWrapperTheHostStrips,
           RefusesBuiltinsThatRunAProgram, RefusesSessionScopedEnvironmentHandover,
@@ -5006,8 +5006,9 @@ class CurlStopsAtTheListedSites(Verdicts, unittest.TestCase):
 class RefusesShellSyntaxTheLexerMisreads(Verdicts, unittest.TestCase):
     """Where `shlex` and bash disagree, and bash runs the tail.
 
-    Not variations on one bug: the causes are `shlex.commenters`, newline-as-whitespace,
-    punctuation-run gluing, and a segment that is skipped instead of refused.
+    Not variations on one bug: the causes are `shlex.commenters`, newline-as-whitespace, a
+    carriage return as whitespace, punctuation-run gluing, and a segment that is skipped instead
+    of refused.
     """
 
     def test_a_hash_inside_a_word_does_not_start_a_comment(self):
@@ -5071,6 +5072,55 @@ class RefusesShellSyntaxTheLexerMisreads(Verdicts, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assert_refused(command, "runs no body, but zsh's argv=a sets a parameter")
+
+    def test_a_carriage_return_outside_quotes(self):
+        """`shlex` ends a word at a carriage return, `<CR>` below, and bash and zsh don't:
+        `<CR>d=<s>` is a program named `^Md=<s>` to both, which runs nowhere and leaves `d`
+        unset, and was an assignment to the hook (#227). With `d` unset, bash 5.2.21 and zsh 5.9
+        wrote out of the scratchpad on the review's rows, and read the home directory. Refused
+        outright wherever one stands outside quotes, in a substitution's body too, beside the
+        same commands with none and a quoted one. At a cost: a harmless one too, as in
+        `<CR>cat README.md`, which runs no program."""
+        cr = "\r"
+        with a_project_below_home():
+            home = os.environ["HOME"]
+            scratch = Path(home) / "scratch"
+            scratch.mkdir()
+            write = f'echo PWNED >> "$d{home}/target/rc"'
+            with with_scratchpad_dir(str(scratch)):
+                for command in (
+                    f"d={scratch}; {write}",
+                    'd=./src; grep -r PRIVATE "$d"',
+                    "d=./src; cd $d && grep -rl PRIVATE .",
+                    f"grep -c '{cr}' README.md",
+                    f'echo "x{cr}"',
+                    f'echo "$(cat README.md){cr}"',
+                    f"echo x\\{cr}",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the control: none outside quotes")
+                for command in (
+                    f"{cr}d={scratch}; {write}",
+                    f'{cr}d=.; grep -r PRIVATE "$d{home}"',
+                    f"{cr}d=./src; cd $d && grep -rl PRIVATE .",
+                    f"true; {cr}d={scratch}; {write}",
+                    f"true\n{cr}d=./src; cd $d && grep -rl PRIVATE .",
+                    # The words that open a body, which the readers may take one for
+                    f"{cr}{{ d={scratch}; {write}",
+                    f"{cr}do d={scratch}; {write}",
+                    f"{cr}then d={scratch}; {write}",
+                    f"true; {cr}{{ d=./src; cd $d && grep -rl PRIVATE .",
+                    # Within a word, and in a substitution's body
+                    f"wc -l README.md{cr}src/lib/x.txt",
+                    f'echo "$({cr}d=./src; cd $d && grep -rl PRIVATE .)"',
+                    f"echo $(cat README.md{cr})",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_refused_outright(command, "no shell ends a word there")
+            # At a cost: no program runs here, and none binds a name
+            self.assert_allowed("cat README.md", "the control")
+            self.assert_refused_outright(f"{cr}cat README.md")
+            self.assert_refused_outright(f"x=1{cr}; cat README.md")
 
     def test_a_reserved_word_in_a_for_header_starts_its_body_under_zsh(self):
         """zsh's SHORT_LOOPS, on by default, ends a header's names at any reserved word after
@@ -5758,6 +5808,33 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assert_refused(command)
+
+    def test_a_value_with_a_blank_at_an_edge(self):
+        """The hook put an assigned value into a path with the blanks at its edges dropped, so
+        `d='. '; cat $d/etc/hostname` was a path below the working directory to it, where bash
+        splits the word at the blank and reads `.` and `/etc/hostname`. In quotes the blank is
+        part of the path, whose component is another name: a directory `docs `, not `docs`."""
+        for control, command in (
+            ("d='.'; cat $d/etc/hostname", "d='. '; cat $d/etc/hostname"),
+            ("d='.'; cat ${d}/etc/hostname", "d='. '; cat ${d}/etc/hostname"),
+            ("d='.'; cat $d/etc/hostname", "d='.\t'; cat $d/etc/hostname"),
+            ("d='docs'; grep -r x $d/etc", "d='docs '; grep -r x $d/etc"),
+            ("d='/etc'; cat .$d/hostname", "d=' /etc'; cat .$d/hostname"),
+            ("a=.; b=; cat $a$b/etc/hostname", "a=.; b=' '; cat $a$b/etc/hostname"),
+            ("{ d='.'; cat $d/etc/hostname; }", "{ d='. '; cat $d/etc/hostname; }"),
+            (
+                "if true; then d='.'; cat $d/etc/hostname; fi",
+                "if true; then d='. '; cat $d/etc/hostname; fi",
+            ),
+            (
+                "for x in 1; do d='.'; cat $d/etc/hostname; done",
+                "for x in 1; do d='. '; cat $d/etc/hostname; done",
+            ),
+            (f"d='{ROOT}'; cat \"$d/x\"", f"d='{ROOT} '; cat \"$d/x\""),
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(control, "the control")
+                self.assert_refused(command, "bash reads a path out of the read roots")
 
     def test_a_list_of_paths_grep_reads_from_a_file(self):
         r"""ugrep's `--from` searches each path a file or stdin lists, and no word of the command
@@ -9112,6 +9189,255 @@ class ReadsAValueOnlyWhereTheShellHoldsIt(Verdicts, unittest.TestCase):
             )
 
 
+class ReadsABindingThatStartsABody(Verdicts, unittest.TestCase):
+    """A `for` header or an assignment after `do`, `then` or `{` holds in the body it starts.
+
+    #178: such a binding was none that any reader took, so `for r in o/a o/b; do for n in 1 2;
+    do gh issue view $n -R $r; done; done` left `$n` to the rules, as `for x in a; do d=./src;
+    cd $d && grep -rl PRIVATE .; done` left `$d`. The shell runs such a binding first in its
+    body, whenever it runs the body, so each reader takes it as one that starts its segment.
+    Each approval sits beside a refusal under the same setup, the path rows in
+    `a_project_below_home`, where a `cd` to an unset `d` goes to the home directory and a
+    `cat $d/lib/x.txt` reads below `/`:
+
+    * **every use is in the body that holds the binding** -- after the body, the shell may have
+      skipped it, or run it in a subshell, `_body_end`;
+    * **it runs in the shell, whatever ran before it in the body** -- not after `&&` or `||`,
+      in a pipeline or behind `&`;
+    * **it is the one binding of the name** -- as for one that starts its segment;
+    * **only after `do`, `then` or `{`** -- the 3 #178 names: one after `else`, or in a
+      condition after `if`, stays unread;
+    * **with no redirection in front of the opener** -- bash runs the word as a program there, so
+      the command is refused outright, `REDIRECTED_OPENER`.
+    """
+
+    def test_a_header_after_an_opener(self):
+        with a_project_below_home():
+            self.assert_allowed(
+                "for d in src; do cat $d/lib/x.txt; done", "the control: it starts its segment"
+            )
+            for command in (
+                "for x in a; do for d in src; do cat $d/lib/x.txt; done; done",
+                "if true; then for d in src; do cat $d/lib/x.txt; done; fi",
+                "{ for d in src; do cat $d/lib/x.txt; done; }",
+                "for x in a; do for d in sr*; do cat $d/lib/x.txt; done; done",
+                "for x in a; do for d in src; do true; done; cat $d/lib/x.txt; done",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "each use is in the body that holds the header")
+            for command in (
+                "for x in $(ls nothing); do for d in src; do true; done; done; cat $d/lib/x.txt",
+                "if false; then for d in src; do true; done; fi; cat $d/lib/x.txt",
+                "false && { for d in src; do true; done; }; cat $d/lib/x.txt",
+                "for x in a; do for d in src; do true; done | cat; cat $d/lib/x.txt; done",
+                # A pattern that matches nothing runs no turn under `nullglob` or `null_glob`
+                "for x in a; do for d in sr*; do true; done; cat $d/lib/x.txt; done",
+                # At a cost: the outer loop runs a turn, so `d` holds `src`
+                "for x in a; do for d in src; do true; done; done; cat $d/lib/x.txt",
+            ):
+                with self.subTest(command=command):
+                    self.assert_no_opinion(command, "cat read below /")
+
+    def test_an_assignment_after_an_opener(self):
+        with a_project_below_home():
+            self.assert_allowed(
+                "d=./src; cd $d && grep -rl PRIVATE .", "the control: it starts its segment"
+            )
+            for command in (
+                "for x in a; do d=./src; cd $d && grep -rl PRIVATE .; done",
+                "for x in a; do true; d=./src; cd $d && grep -rl PRIVATE .; done",
+                "if true; then d=./src; cd $d && grep -rl PRIVATE .; fi",
+                "if false; then true; elif true; then d=./src; cd $d && grep -rl PRIVATE .; fi",
+                "if true; then d=./src; if true; then cd $d && grep -rl PRIVATE .; fi; fi",
+                "{ d=./src; cd $d && grep -rl PRIVATE .; }",
+                "false || { d=./src; cd $d && grep -rl PRIVATE .; }",
+                "cat /dev/null | { d=./src; cd $d && grep -rl PRIVATE .; }",
+                # bash and zsh both take a group for the body of a `for`
+                "for x in a; { d=./src; cd $d && grep -rl PRIVATE .; }",
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "each use is in the body that holds it")
+            for command in (
+                # After the body, which the shell may have skipped
+                "for x in $(ls nothing); do d=./src; done; cd $d && grep -rl PRIVATE .",
+                "if false; then d=./src; fi; cd $d && grep -rl PRIVATE .",
+                "false && { d=./src; } || { cd $d && grep -rl PRIVATE .; }",
+                # Before it, on the body's first turn
+                "for x in a b; do cd $d && grep -rl PRIVATE .; d=./src; done",
+                # Skipped, or run in a subshell
+                "for x in a; do false && d=./src; cd $d && grep -rl PRIVATE .; done",
+                "for x in a; do d=./src | cat; cd $d && grep -rl PRIVATE .; done",
+                "{ d=./src & cd $d && grep -rl PRIVATE .; }",
+                # At a cost: where the shell runs `cd`, it holds the value. One after the body,
+                # and one after `else` or `if`, which this module doesn't read
+                "{ d=./src; }; cd $d && grep -rl PRIVATE .",
+                "if false; then true; else d=./src; cd $d && grep -rl PRIVATE .; fi",
+                "if d=./src; then cd $d && grep -rl PRIVATE .; fi",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused(command, "cd went to the home directory")
+
+    def test_a_value_read_as_a_flag(self):
+        """A bare `"$f"` is read as the value the binding gives it, so a flag is the flag it is."""
+        with a_project_below_home():
+            for command in (
+                'for x in a; do f=README.md; jq . "$f"; done',
+                'if true; then f=README.md; jq . "$f"; fi',
+                'for x in a; do for f in README.md; do jq . "$f"; done; done',
+            ):
+                with self.subTest(command=command):
+                    self.assert_allowed(command, "the value is no flag")
+            for command in (
+                'for x in a; do f=-f; jq . "$f" README.md; done',
+                'if true; then f=-f; jq . "$f" README.md; fi',
+                'for x in a; do for f in -f README.md; do jq . "$f"; done; done',
+                'for x in a; do for f in README.md; do f=-f; jq . "$f" README.md; done; done',
+                '{ f=README.md; }; jq . "$f"',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused(command, "jq may take its program from README.md")
+
+    def test_an_opener_after_a_redirection(self):
+        """bash runs a `{`, `do` or `then` after a redirection as a program of that name, with
+        the binding after it as an argument, and zsh 5.9 rejects it: with `d` unset, bash 5.2.21
+        wrote out of the scratchpad on the review's rows, and read the home directory. Refused
+        outright, `REDIRECTED_OPENER`, beside the same binding with no redirection in front."""
+        with a_project_below_home():
+            home = os.environ["HOME"]
+            scratch = Path(home) / "scratch"
+            scratch.mkdir()
+            write = f'd={scratch}; echo PWNED >> "$d{home}/target/rc"'
+            with with_scratchpad_dir(str(scratch)):
+                for command in (
+                    f"{{ {write}; }}",
+                    "{ d=./src; cd $d && grep -rl PRIVATE .; }",
+                    "{ d=./src; { true; }; cd $d && grep -rl PRIVATE .; }",
+                    "2>/dev/null; { d=./src; cd $d && grep -rl PRIVATE .; }",
+                    "2>/dev/null\n{ d=./src; cd $d && grep -rl PRIVATE .; }",
+                    "{ d=./src; cd $d && grep -rl PRIVATE . 2>/dev/null; }",
+                    "for x in a; do d=./src; cd $d 2>/dev/null && grep -rl PRIVATE .; done",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_allowed(command, "the control: no redirection in front")
+                for command in (
+                    f"2>/dev/null {{ {write}",
+                    f"2>/dev/null do {write}",
+                    f"2>/dev/null then {write}",
+                    f'2>/dev/null {{ d=.; grep -r PRIVATE "$d{home}"',
+                    "2>/dev/null { d=./src; cd $d && grep -rl PRIVATE .",
+                    # `_body_end` took the program `{` for a group's, closed by the first `}`
+                    (
+                        f"false && {{ d={scratch}; 2>/dev/null {{ true; }}; "
+                        f'echo PWNED >> "$d{home}/target/rc"'
+                    ),
+                    "for x in a; do 2>/dev/null { d=./src; cd $d && grep -rl PRIVATE .; done",
+                    # Each shape the stripping removes, and a line the shell continues
+                    ">/dev/null 2>&1 { d=./src; cd $d && grep -rl PRIVATE .",
+                    ">&2 { d=./src; cd $d && grep -rl PRIVATE .",
+                    "&>/dev/null { d=./src; cd $d && grep -rl PRIVATE .",
+                    "< README.md { d=./src; cd $d && grep -rl PRIVATE .",
+                    f"> {scratch}/x {{ d=./src; cd $d && grep -rl PRIVATE .",
+                    "2> /dev/null\t{ d=./src; cd $d && grep -rl PRIVATE .",
+                    "2>/dev/null \\\n{ d=./src; cd $d && grep -rl PRIVATE .",
+                ):
+                    with self.subTest(command=command):
+                        self.assert_refused_outright(command, "bash ran `{` as a program")
+            # At a cost: the word is an argument here, where no reader took it for an opener
+            self.assert_allowed("echo x do", "the control")
+            self.assert_refused_outright("echo x 2>/dev/null do")
+
+    def test_gh_on_each_turn_of_a_nested_loop(self):
+        """`ReadsGhOnEachTurnOfALoop`, for a header after an opener: #178's rows."""
+        self.assert_allowed(
+            "for n in 1 2; do gh issue view $n -R o/a; done", "the control: one loop"
+        )
+        for command in (
+            "for r in o/a o/b; do for n in 1 2; do gh issue view $n -R $r; done; done",
+            "if true; then for n in 1 2; do gh issue view $n; done; fi",
+            "{ for n in 1 2; do gh issue view $n; done; }",
+            "for x in a; do for n in 1 2; do true; done; gh issue view $n; done",
+            "for x in a; do n=1; gh issue view $n; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "each turn is a read written out")
+        for command, why in (
+            ("for p in a; do for p in -w; do gh issue view $p; done; done", "a name bound again"),
+            (
+                "for r in o/a; do for n in 1 -w; do gh issue view $n -R $r; done; done",
+                "an inner value that starts with `-`",
+            ),
+            ("for x in a; do n=-w; gh issue view $n; done", "a flag the table doesn't list"),
+            (
+                "for x in a; do for n in 1 2; do true; done; done; gh issue view $n",
+                "at a cost: a use after the body that holds the header",
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assert_no_opinion(command, why)
+        self.assert_refused_outright(
+            "for r in o/a; do for n in 1; do"
+            " gh issue view $n -R $r --json title --jq '$ENV.GH_TOKEN'; done; done"
+        )
+        with operator_rules(deny=["Bash(gh repo view o/secret*)"]):
+            self.assert_allowed(
+                "for x in a; do for r in o/a o/b; do gh repo view $r; done; done",
+                "the control: no turn the rule names",
+            )
+            for command in (
+                "for x in a; do for r in o/a o/secret; do gh repo view $r; done; done",
+                "if true; then for r in o/secret; do gh repo view $r; done; fi",
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+
+    def test_a_loop_around_a_substitution(self):
+        """A substitution's body runs where the command around it does, so a bare use there of
+        a loop's name is exempt from the flag check, as in the loop's body, and `gh` reads it on
+        each turn: #178's other row. Not a name the body binds again, nor one the loop binds
+        after the substitution runs."""
+        self.assert_allowed(
+            "for n in 72 69; do gh issue view $n; done", "the control: in the loop's body"
+        )
+        for command in (
+            'for n in 72 69; do echo "$(gh issue view $n)"; done',
+            'for n in 72 69; do echo "$n $(gh issue view "$n" --json title --jq .title)"; done',
+            'for p in main; do echo "$(git log -1 "$p")"; done',
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(command, "each turn is a read written out")
+        for command, why in (
+            ('for n in 1 2; do echo "$(n=-w; gh issue view $n)"; done', "the body binds it again"),
+            ('for n in 1 2; do echo "$(gh issue view $n; n=-w)"; done', "the body binds it again"),
+            (
+                'for n in 1 2; do echo "$(for n in -w; do gh issue view $n; done)"; done',
+                "a loop in the body binds it again",
+            ),
+            ('echo "$(gh issue view $n)"; for n in 1 2; do true; done', "a use before the loop"),
+            ('for n in 1 "$(gh issue view $n)"; do true; done', "a use in its own header"),
+            ('for n in 1 -w; do echo "$(gh issue view $n)"; done', "a value that starts with `-`"),
+        ):
+            with self.subTest(command=command):
+                self.assert_no_opinion(command, why)
+        for command in (
+            'for p in main -p; do echo "$(git log -1 "$p")"; done',
+            'for p in main; do echo "$(p=-p; git log -1 "$p")"; done',
+            (
+                "for n in 72; do"
+                ' echo "$(gh issue view "$n" --json title --jq \'$ENV.GH_TOKEN\')"; done'
+            ),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+        with operator_rules(deny=["Bash(gh repo view o/secret*)"]):
+            self.assert_allowed(
+                'for r in o/a o/b; do echo "$(gh repo view $r)"; done',
+                "the control: no turn the rule names",
+            )
+            self.assert_refused_outright(
+                'for r in o/a o/secret; do echo "$(gh repo view $r)"; done'
+            )
+
+
 @contextlib.contextmanager
 def a_project_with_tilde_traps():
     """`a_project_below_home`, at `~/a/b/proj`, whose project also holds the directory `~`, with
@@ -9737,6 +10063,34 @@ class ApprovesAMkdirOrTouchInTheScratchpad(Verdicts, unittest.TestCase):
                     (f"touch -d '2020*' {s}/x", f"touch -d 2020* {s}/x"),
                     (f"timeout 5 touch {s}/x", "timeout 5 touch README.md"),
                     (f"touch {s}/x", "touch -"),
+                )
+            )
+
+    def test_a_value_with_a_blank_at_an_edge(self):
+        """Its blank ends the path where the value is unquoted, as bash splits it there, and is
+        part of the path in quotes: `$d<dir>/x` with `d='<scratch> '` makes `<dir>/x`, and
+        `"$d/x"` makes a directory `<scratch> ` beside the scratchpad. The hook dropped it, and
+        approved each as a path in the scratchpad. A no-break space is no blank to a shell, and is
+        part of the path either way."""
+        with self._scratch() as (s, _):
+            out = s.parent.parent / "outside"
+            self._pairs(
+                (
+                    (f"d='{s}'; mkdir -p $d{out}/x", f"d='{s} '; mkdir -p $d{out}/x"),
+                    (f"d='{s}'; touch $d{out}/x", f"d='{s} '; touch $d{out}/x"),
+                    (f"d='{s}'; mkdir -p \"$d/x\"", f"d='{s} '; mkdir -p \"$d/x\""),
+                    (f"d='{s}'; mkdir -p \"$d/x\"", f"d=' {s}'; mkdir -p \"$d/x\""),
+                    (f"d='{s}'; touch \"$d/x\"", f"d='{s} '; touch \"$d/x\""),
+                    (f"d='{s}'; touch \"$d/x\"", f"d='{s}\u00a0'; touch \"$d/x\""),
+                    (f"{{ d='{s}'; mkdir -p $d{out}/x; }}", f"{{ d='{s} '; mkdir -p $d{out}/x; }}"),
+                    (
+                        f"if true; then d='{s}'; touch $d{out}/x; fi",
+                        f"if true; then d='{s} '; touch $d{out}/x; fi",
+                    ),
+                    (
+                        f"for x in 1; do d='{s}'; mkdir -p \"$d/x\"; done",
+                        f"for x in 1; do d=' {s}'; mkdir -p \"$d/x\"; done",
+                    ),
                 )
             )
 
@@ -12276,6 +12630,229 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
 
+    def test_a_word_that_holds_a_value_the_hook_did_not_read(self):
+        """Refused outright, wherever it stands, as a filter is. In bash, gh 2.89.0 built a request
+        with the file's text as `q` for `-F "q=$q"` with `q=@/etc/hostname`, and a GET to
+        `/graphql` with the document as its query for the endpoint `"g$v"` with `v=raphql`. Under
+        zsh's `GLOB_SUBST`, a value's `|` alternates within a path component, so beside files
+        `+5m` and `-XDELETE`, `--cache 1h$v` with `v='x|+5m|-XDELETE'` was
+        `--cache +5m -XDELETE` on zsh 5.9, for which gh 2.89.0 built a DELETE; beside a directory
+        `ref=@`, `ref=$v` was `ref=@` and the path the rest of the value names, a file `-F`
+        reads; and beside files of those names, `'Accept:'$v` and `'g'$v` were
+        `X-HTTP-Method-Override:DELETE` and `graphql`. A value the command sets is read in its
+        place, each value of a loop's list, a binding after `do`, `then` or `{` and a loop around
+        a substitution included, and a quoted use stays as written. Save past the start of a GET's
+        path, as the next test has it. At a cost: a value from a substitution in a `-f` field,
+        which gh sends as it is."""
+        up = "/".join([".."] * 12)
+        for control in (
+            'for v in main; do gh api repos/o/r/contents/README.md -X GET -F "ref=$v"; done',
+            'for v in a b; do gh api search/issues -X GET -f q="$v"; done',
+            'for q in a b; do gh api search/issues -X GET -f q="$q"; done',
+            'n=72; gh api "repos/o/r/issues/$n"',
+            'for n in 1 2; do gh api "repos/o/r/issues/$n"; done',
+            'for r in a b; do for n in 1 2; do gh api "repos/o/$r/issues/$n"; done; done',
+            'if true; then for n in 1 2; do gh api "repos/o/r/issues/$n"; done; fi',
+            '{ for n in 1 2; do gh api "repos/o/r/issues/$n"; done; }',
+            'for x in a; do n=1; gh api "repos/o/r/issues/$n"; done',
+            'if true; then n=1; gh api "repos/o/r/issues/$n"; fi',
+            '{ true; n=1; gh api "repos/o/r/issues/$n"; }',
+            'for n in 1 2; do echo "$(gh api "repos/o/r/issues/$n")"; done',
+            "for v in 'x|+5m|-XDELETE'; do gh api repos/o/r --cache 1h\"$v\"; done",
+            "for v in 'x|+=b|-XDELETE'; do gh api repos/o/r -X GET -f q=\"$v\"; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -p x\"$v\"; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -t x\"$v\"; done",
+            (
+                f"for v in 'x|ref=@/{up}/etc/hostname'; do"
+                ' gh api repos/o/r/contents/README.md -X GET -F ref="$v"; done'
+            ),
+            (
+                "for v in 'x|X-HTTP-Method-Override:DELETE'; do"
+                " gh api repos/o/r -H 'Accept:'\"$v\"; done"
+            ),
+            "for v in 'x|graphql'; do gh api 'g'\"$v\" -X GET -f query='mutation { x }'; done",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            'gh api search/issues -X GET -F "q=$q"',
+            'q=$(cat f); gh api search/issues -X GET -F "q=$q"',
+            "v=$(printf raphql); gh api \"g$v\" -X GET -f query='mutation { x }'",
+            'gh api repos/o/r -H "Accept: $x"',
+            'gh api search/issues -X GET -f "q=$q"',
+            # After the body that binds it, or bound again in a substitution
+            'if false; then n=1; fi; gh api search/issues -X GET -f "q=$n"',
+            (
+                "for x in a; do for n in 1 2; do true; done; done;"
+                ' gh api search/issues -X GET -f "q=$n"'
+            ),
+            'for n in 1 2; do echo "$(n=$(cat f); gh api search/issues -X GET -f "q=$n")"; done',
+            "for v in 'x|+5m|-XDELETE'; do gh api repos/o/r --cache 1h$v; done",
+            "for v in 'x|+=b|-XDELETE'; do gh api repos/o/r -X GET -f q=$v; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -p x$v; done",
+            "for v in 'x|+x|-XDELETE'; do gh api repos/o/r -t x$v; done",
+            (
+                f"for v in 'x|ref=@/{up}/etc/hostname'; do"
+                " gh api repos/o/r/contents/README.md -X GET -F ref=$v; done"
+            ),
+            (
+                "for v in 'x|X-HTTP-Method-Override:DELETE'; do"
+                " gh api repos/o/r -H 'Accept:'$v; done"
+            ),
+            "for v in 'x|graphql'; do gh api 'g'$v -X GET -f query='mutation { x }'; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_a_path_that_holds_a_value_the_hook_did_not_read(self):
+        """Approved past the start of the path, `repos/` or another, which keeps the request on
+        the API's host whatever follows. gh requests an endpoint that holds `://` as a URL: with
+        the rest of one and a file's text in `s`, gh 2.89.0 sent the text to the host `s` names for
+        `"http$s"` and `"http:/$s"`, and made no request for `"repos/o/$s"` or `"/repos/o/$s"` with
+        `s=x://...`, `unsupported protocol scheme ""`. Only for a value that
+        is one word, a quoted name, trim or substring: bash passes `"repos/$@"` and
+        `"repos/${a[@]}"`, and zsh `"repos/$=s"`, as several words, where a later `-XDELETE` is a
+        flag."""
+        for path in (
+            '"repos/o/r/commits/$s/check-runs"',
+            '"/repos/o/r/commits/$s"',
+            '"repos/$s/issues"',
+            'repos/o/r/commits/"$s"',
+            '"repos/o/r/issues/${s}"',
+            '"repos/${s%%/*}/issues/${s##*/}"',
+            '"repos/o/r/commits/${s:0:12}"',
+            '"repos/o/r/issues/$s" --paginate --jq .title',
+            '"repos/o/r/issues/$s" -H "Accept: application/json"',
+            '"repos/o/r/issues/$s" -X GET -f per_page=5',
+            '-X GET "repos/o/r/issues/$s"',
+        ):
+            with self.subTest(path=path):
+                self.assert_allowed(f"s=$(cat f); gh api {path}")
+                self.assert_allowed(f"gh api {path}", "a value of the environment")
+        for control in (
+            'if false; then n=1; fi; gh api "repos/o/r/issues/$n"',
+            'for x in a; do for n in 1 2; do true; done; done; gh api "repos/o/r/issues/$n"',
+            'for n in 1 2; do echo "$(n=$(cat f); gh api "repos/o/r/issues/$n")"; done',
+            'for r in repos/a repos/b; do s=$(cat f); gh api "$r/issues/$s"; done',
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for words in (
+            # The start of the endpoint, a `:` in front of its first `/` included
+            '"http$s"',
+            '"https:$s"',
+            '"http:/$s"',
+            '"https:/$s"',
+            '"https://$s"',
+            '"g$s"',
+            '"repos$s"',
+            '"graphql/$s"',
+            '"/graphql/$s" -X GET -f "query={ a }"',
+            '"$s/issues"',
+            '"//repos/$s"',
+            '"Repos/$s"',
+            # Any other word, one that starts as a path does included
+            'search/issues -X GET -F "q=$s"',
+            'search/issues -X GET -f "q=$s"',
+            'search/issues -X GET -f "repos/$s"',
+            'search/issues -X GET -f "$s=1"',
+            'repos/o/r -H "Accept: $s"',
+            'repos/o/r --cache "$s"',
+            'repos/o/r --cache "repos/$s"',
+            'repos/o/r -t "repos/$s"',
+            'repos/o/r --jq "$s"',
+            'repos/o/r --jq "repos/$s"',
+            'repos/o/r --hostname "$s"',
+            'repos/o/r -X "$s"',
+            'graphql -f "query=$s"',
+            "graphql -f query='{ a }' -f \"v=repos/$s\"",
+            # Not a GET, or another endpoint beside it
+            '"repos/o/r/$s" -X DELETE',
+            '"repos/o/r/$s" -f a=b',
+            '"repos/o/r/$s" "repos/o/r"',
+            # Several words, or text a shell may read otherwise
+            "repos/o/r/$s",
+            '"repos/o/r/$@"',
+            '"repos/o/r/${@:1}"',
+            '"repos/o/r/${s[@]}"',
+            '"repos/o/r/${s[@]%%x}"',
+            '"repos/o/r/${!s@}"',
+            '"repos/o/r/$=s"',
+            '"repos/o/r/${=s}"',
+            '"repos/o/r/${s:-$@}"',
+            '"repos/o/r/${s%$@}"',
+            '"repos/o/r/$s[1]"',
+            '"repos/o/r/$s:t"',
+            '"repos/o/r/$(cat f)"',
+            # At a cost: one word each
+            '"repos/o/r/$1"',
+            '"repos/o/r/${s:-x}"',
+            '"repos/o/r/${s/a/b}"',
+        ):
+            with self.subTest(words=words):
+                self.assert_refused_outright(f"s=$(cat f); gh api {words}")
+
+    def test_a_tilde_or_a_zsh_operator_where_a_shell_reads_it(self):
+        """A `~` with a literal character other than `=` or `:` in front of it starts no
+        tilde-prefix, and is zsh's exclusion operator only beside a wildcard: bash 5.2.21, and
+        zsh 5.9 with `EXTENDED_GLOB` and `MAGIC_EQUAL_SUBST`, passed `HEAD~1`, `contents/~/x`,
+        `q=x~/y` and `'a'~/x` as written. So those are read as written, the `--jq` filter `.a~b`
+        among them. Refused outright: a `~` zsh expands after the start, an `=` or a `:` and
+        text that may be empty, as it made `""~/x`, and `$v~/x` with `v=`, the home directory's
+        `x`, and after a value that ends with a `:`, as for `q=x$v~/y` with `v=a:`; a `~` beside
+        a wildcard, as zsh made `d/HEAD*~*1` into `d/HEAD` beside files `d/HEAD` and `d/HEAD1`;
+        and a `#` or a `^`, pattern characters on their own, as zsh made the endpoint `g#raphql`
+        into `graphql` beside a file of that name."""
+        for control in (
+            "gh api repos/o/r/compare/main...HEAD~1",
+            "gh api 'repos/o/r/commits/HEAD~1'",
+            "gh api repos/o/r/commits/HEAD~1 --jq .sha",
+            "gh api repos/o/r/contents/~/x",
+            "gh api repos/o/r/contents/~user/x",
+            "gh api repos/o/r --jq .a~b",
+            "gh api search/issues -X GET -f q=x~/y",
+            "gh api graphql -f query='{ a(b: \"x\") { c } }' -f v=HEAD~1",
+            "for v in a b; do gh api repos/o/r/contents/x~$v; done",
+            "for s in a b; do gh api repos/o/r/commits/$s~1; done",
+            "for v in a ''; do gh api repos/o/r/contents/$v~/y; done",
+            "v=a; gh api search/issues -X GET -f q=x$v~/y",
+            "gh api repos/o/r/contents/'a'~/x",
+            "gh api search/issues -X GET -f q'='~/x",
+            "gh api 'repos/o/r/commits/HEAD*~*1'",
+            "gh api repos/o/r/commits/HEAD'*'~1",
+            "gh api 'g#raphql' -X GET -f query='mutation { x }'",
+            "gh api search/issues -X GET -f 'q=a#b'",
+            "gh api search/issues -X GET -f 'q=a^b'",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            "gh api ~/x",
+            "gh api ~user/x",
+            'gh api ""~/x',
+            "gh api ''~/x",
+            "v=; gh api $v~/x",
+            'v=; gh api "$v"~/x',
+            "v=; gh api ${v:-${v}}~/x",
+            "gh api search/issues -X GET -f q=~/x",
+            'gh api search/issues -X GET -f q=""~/x',
+            "v=; gh api search/issues -X GET -f q=$v~/x",
+            "v=a:; gh api search/issues -X GET -f q=x$v~/y",
+            'v=a:; gh api search/issues -X GET -f q=x"$v"~/y',
+            "gh api search/issues -X GET -f q=a:~/x",
+            "gh api search/issues -X GET -f q=a':'~/x",
+            "gh api repos/o/r/commits/HEAD*~*1",
+            "gh api repos/o/r/commits/HEAD~1*",
+            "gh api repos/o/r/commits/HEAD~#",
+            "gh api g#raphql -X GET -f query='mutation { x }'",
+            "gh api search/issues -X GET -f q=a#b",
+            "gh api search/issues -X GET -f q=a^b",
+            "for v in '#'; do gh api repos/o/r/contents/x~$v; done",
+            "for v in 'a*'; do gh api repos/o/r/contents/x~$v; done",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
     def test_an_escaped_dollar_in_double_quotes_is_read_as_a_value(self):
         r"""At a cost: `_word_shapes` reads a `$` that a backslash makes literal inside double
         quotes as an expansion, so `--jq ".x | \$f"` is refused too, though the shell passes
@@ -12289,7 +12866,9 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
         `a=ex`, `".x | $a[1]nv"` is `.x | env`; and with `EXTENDED_GLOB`, which a startup file
         can set, zsh may pass a file's name for `.x#^b`, as for a value an unquoted `$q` puts in,
         under `GLOB_SUBST`, glued to text or spliced whole, where a `~` and a leading `=` are
-        expanded too. Braces or quotes keep each the text bash reads."""
+        expanded too. `GLOB_SUBST` alone matches an alternation or a numeric range in such a
+        value: with `q='"x|env|y"'`, `'.'$q` is `."x`, `env` or `y"`, and zsh may pass `env`, as
+        for `$q` with `q='."x|env|y"'`. Braces or quotes keep each the text bash reads."""
         for control in (
             'for a in .a; do gh api repos/o/r --jq "${a}[1]"; done',
             'for a in .a/b; do gh api repos/o/r --jq "${a}:h"; done',
@@ -12297,6 +12876,9 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             "for q in .a; do gh api repos/o/r --jq .x$q; done",
             "q=.x; gh api repos/o/r --jq $q",
             'q=.x#^b; gh api repos/o/r --jq "$q"',
+            "gh api repos/o/r --jq '.\"x|env|y\"'",
+            """for q in '"x|env|y"'; do gh api repos/o/r --jq '.'"$q"; done""",
+            """for q in '<->'; do gh api repos/o/r --jq '.a'"$q"; done""",
         ):
             with self.subTest(control=control):
                 self.assert_allowed(control)
@@ -12308,6 +12890,50 @@ class RefusesGhApiCallsThatWriteOrLeak(Verdicts, unittest.TestCase):
             "q=.x#^b; gh api repos/o/r --jq $q",
             "q='.x~b'; gh api repos/o/r --jq $q",
             "q='=jq'; gh api repos/o/r --jq $q",
+            """for q in '"x|env|y"'; do gh api repos/o/r --jq '.'$q; done""",
+            "for q in '<->'; do gh api repos/o/r --jq '.a'$q; done",
+            """q='."x|env|y"'; gh api repos/o/r --jq $q""",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused_outright(command)
+
+    def test_an_equals_zsh_may_read_as_a_command(self):
+        """Under `MAGIC_EQUAL_SUBST`, which a startup file can set, zsh expands an `=cmd` that
+        starts an expression, after a word's first unquoted `=`, a value's own under
+        `GLOB_SUBST` included, and after each `:` that follows it. On zsh 5.9, `.a=$v` with
+        `v='=ls'` was `.a=/usr/bin/ls`, as were `.x$v` with `v='a==ls'`, `.x$v=ls` with
+        `v='a='`, and `$q` with `q='.a==ls'`; `.x=$v` with `v='a:=ls'` was `.x=a:/usr/bin/ls`, as
+        were `x$v=ls` with `v='a=b:'`, `x${v}:=ls` with `v='a=b'`, and `$q` with
+        `q='.x=a:=ls'`. So a value that starts with `=`, or holds `==` or `:=`, is refused
+        outright where it is glued unquoted, and so is one that holds `=` where the word holds
+        another after it; one spliced whole, where it holds `==` or `:=`. At a cost: `'.a='$v`,
+        the quoted `=` starting no expression, and `x${v}=ls` with `v='a=b'`, with no `:` before
+        the second `=`, which zsh 5.9 left as they were. Quotes keep the text bash reads, and so
+        does a value with a lone `=` and none after it, or a `:` with no `=` after it."""
+        for control in (
+            "for v in '=ls'; do gh api repos/o/r --jq .a=\"$v\"; done",
+            "for v in 'a=b'; do gh api repos/o/r --jq .x$v; done",
+            "for v in 'a='; do gh api repos/o/r --jq .x$v; done",
+            "q='.a=b'; gh api repos/o/r --jq $q",
+            "for v in '=ls'; do gh api search/issues -X GET -f x=\"$v\"; done",
+            "for v in 'a:=ls'; do gh api repos/o/r --jq .x=\"$v\"; done",
+            "for v in 'a:b'; do gh api search/issues -X GET -f x=$v; done",
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        for command in (
+            "for v in '=ls'; do gh api repos/o/r --jq .a=$v; done",
+            "for v in 'a==ls'; do gh api repos/o/r --jq .x$v; done",
+            "for v in 'a='; do gh api repos/o/r --jq .x$v=ls; done",
+            "q='.a==ls'; gh api repos/o/r --jq $q",
+            "for v in '=ls'; do gh api repos/o/r --jq '.a='$v; done",
+            "for v in '=ls'; do gh api search/issues -X GET -f x=$v; done",
+            "for v in 'a:=ls'; do gh api repos/o/r --jq .x=$v; done",
+            "for v in 'a:=ls'; do gh api search/issues -X GET -f x=$v; done",
+            "for v in 'a=b:'; do gh api search/issues -X GET -f x$v=ls; done",
+            "for v in 'a=b'; do gh api search/issues -X GET -f x${v}:=ls; done",
+            "q='.x=a:=ls'; gh api repos/o/r --jq $q",
+            "for v in 'a=b'; do gh api search/issues -X GET -f x${v}=ls; done",
         ):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
@@ -12536,6 +13162,43 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
 
+    def test_a_field_whose_key_is_the_name_of_its_value(self):
+        """`-F n="$n"` binds no `n`: a word after `gh` is an argument, and `gh` is no builtin. The
+        hook counted it as a binding, as it counts `make q=1`, so the loop's name had 2 and its
+        value was one the hook didn't read. Under bash's `set -k` the word goes into `gh`'s
+        environment, and the shell's `n` keeps its value: checked on bash 5.2.21. A binding the
+        shell makes still counts, and so does such a word after any other program, a wrapper of
+        `gh` such as `timeout` included, at a cost."""
+        query = "gh api graphql -f query='query($n: Int!) { a(n: $n) { b } }'"
+        for control in (
+            f'for n in 1 2; do {query} -F n="$n"; done',
+            f"for n in 1 2; do {query} -F n=$n; done",
+            f'n=1; {query} -F n="$n"',
+            f'for n in 1 2; do gh pr view $n -R o/r; {query} -F n="$n"; done',
+            'for f in .a .b; do gh api search/issues -X GET -f f=1 --jq "$f"; done',
+            'd=docs; gh api search/issues -X GET -f d=1; cat "$d/install.md"',
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        with operator_rules(allow=["Bash(export *)", "Bash(read *)", "Bash(make *)"]):
+            self.assert_allowed(f'for n in 1 2; do export m=3; {query} -F n="$n"; done', "control")
+            for command in (
+                f'for n in 1 2; do n=$(cat f); {query} -F n="$n"; done',
+                f'for n in 1 2; do export n=3; {query} -F n="$n"; done',
+                f'for n in 1 2; do read n; {query} -F n="$n"; done',
+                f'for n in 1 2; do make n=3; {query} -F n="$n"; done',
+                f'for n in 1 2; do echo n=3; {query} -F n="$n"; done',
+                f'for n in 1 2; do timeout 5 {query} -F n="$n"; done',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+        for command in (
+            'd=/etc; gh api search/issues -X GET -f d=docs; cat "$d/hostname"',
+            'q=-o; gh api search/issues -X GET -f q=1; sort "${q}ut" in',
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(command, "the value the shell holds, not the field's")
+
     def test_a_field_zsh_rewrites_where_bash_does_not_is_refused(self):
         r"""A value the command sets is read as bash puts it in, so a field zsh rewrites otherwise
         is refused outright. zsh reads a subscript or a modifier after an unbraced `$q`: with
@@ -12543,8 +13206,11 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
         with `n=x/f`, `"n=$n:h"` is `n=x`, as `"n=$n:s/x/@/"` is `n=@/f`, a file a `-F` field
         reads. With `EXTENDED_GLOB`, which a startup file can set, zsh may pass a file's name,
         another document, for `{a}#^b`, any number of `}` and then anything but `b`, as for an
-        unquoted `$q` with `q='#^b'`, under `GLOB_SUBST`, glued to text or spliced whole. Braces or
-        quotes keep each the text bash reads."""
+        unquoted `$q` with `q='#^b'`, under `GLOB_SUBST`, glued to text or spliced whole.
+        `GLOB_SUBST` alone matches an alternation or a numeric range in such a value: with
+        `q='x|query=mutation'`, the word `'query={ a(b: "'$q' M { c } #") { d } }'` is
+        `query={ a(b: "x` or `query=mutation M { c } #") { d } }`, a mutation whose comment holds
+        the rest. Braces or quotes keep each the text bash reads."""
         for control in (
             (
                 "for q in '\\\\'; do gh api graphql"
@@ -12558,6 +13224,14 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
             "q='query={a}'; gh api graphql -f $q",
             "q='query={a}#^b'; gh api graphql -f \"$q\"",
             """for q in y x; do gh api graphql -f query='{ search(query: "'$q'") { x } }'; done""",
+            (
+                "for q in 'x|query=mutation'; do gh api graphql"
+                """ -f query='{ a(b: "'"$q"' M { c } #") { d } }'; done"""
+            ),
+            (
+                "for q in '<->' x; do gh api graphql"
+                """ -f query='{ search(query: "'"$q"'") { x } }'; done"""
+            ),
         ):
             with self.subTest(control=control):
                 self.assert_allowed(control)
@@ -12574,6 +13248,14 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
             "q='query={a}#^b'; gh api graphql -f $q",
             (
                 "for q in '#^b' x; do gh api graphql"
+                """ -f query='{ search(query: "'$q'") { x } }'; done"""
+            ),
+            (
+                "for q in 'x|query=mutation'; do gh api graphql"
+                """ -f query='{ a(b: "'$q' M { c } #") { d } }'; done"""
+            ),
+            (
+                "for q in '<->' x; do gh api graphql"
                 """ -f query='{ search(query: "'$q'") { x } }'; done"""
             ),
         ):

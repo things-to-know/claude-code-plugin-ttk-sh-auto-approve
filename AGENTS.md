@@ -135,6 +135,12 @@ insists on its own filename, symlink to this file rather than copying it.
     - An operand below a value the hook didn't read isn't walked: the residual of `grep -r x "$d"`
     - A wildcard operand is matched every way a startup file can make the shell read it
       (`_glob_matches`); one it can't bound, such as `**`, is walked from its literal directory
+  - An assigned value stands in a path as the command assigns it, the blanks at its edges included
+    (`_ReadScope`)
+    - Unquoted, the shell splits the word there: `d='. '; cat $d/etc/hostname` reads `.` and
+      `/etc/hostname`
+    - Quoted, the blank is part of the path: `"$d/x"` with `d='<scratchpad> '` is in a directory
+      beside the scratchpad
   - A wildcard the shell expands reads what it matches, which can be a link out, as `k*` is
     with `k -> ~/.ssh`
     - Both layers read each path it may match, `_glob_matches`' way, as a literal path is read,
@@ -266,6 +272,11 @@ insists on its own filename, symlink to this file rather than copying it.
           - A name a glob or `$(ls)` list picks is a file's, which isn't empty
           - At a cost: `n=$(wc -l < f); echo $n=lines` is refused
         - A name the command doesn't set is left to the readers, which can't resolve it
+  - A carriage return outside quotes, `<CR>` here, is refused outright, under any rule: bash
+    and zsh end no word there, and `shlex` did, so the hook read `<CR>d=<s>` as an assignment,
+    where both shells ran a program of that name and left `d` unset (#227)
+    - A quoted one stays approved, as in `grep -c '<CR>' f`
+    - At a cost: a harmless one too, as in `<CR>cat README.md`, which runs no program
   - Aliases and functions from the user's shell startup file apply as well, and the hook can't
     see them. The module docstring of `sh_auto_approve.py` has the sources.
   - A `cd` or `pushd` target `CDPATH` may redirect, one that doesn't start with `/`, `./` or
@@ -278,6 +289,10 @@ insists on its own filename, symlink to this file rather than copying it.
         after `pushd "$d"` is
     - And for a word `cd` that is no command, which `_directory_targets` reads as a move too, as
       in `grep -w cd README.md`
+  - A `{`, `do` or `then` after a redirection on its line is refused outright
+    (`REDIRECTED_OPENER`): bash runs it as a program of that name, and the hook strips the
+    redirection before it reads a body's opener (#178)
+    - At a cost: `echo x 2>/dev/null do` too
 - **Fail closed.** Print nothing unless the command is proven read-only. On
   any error, exit 0 with no output. Never exit 2: that blocks the call instead
   of handing it to the user. A crash or timeout also falls back to the normal
@@ -299,10 +314,62 @@ insists on its own filename, symlink to this file rather than copying it.
           document is read as written, `$q`
     - No `-F` document with a placeholder gh fills in from the repository
       (`GH_FIELD_PLACEHOLDER`): git lets a branch's name hold `"` and `}`
+  - No word after `gh` binds a name of the shell (`_bindings`): a field's key is often the name of
+    its value, as in `-f q="$q"`
+    - Any other program's `name=` argument still counts as a binding, as in `make q=1`, which
+      leaves `q` a value the hook doesn't read
+    - At a cost: `gh`'s own behind a wrapper, as in `timeout 5 gh api ... -f q="$q"`
+  - `gh api` refuses a word that holds a value the hook didn't read, save past the start of a GET's
+    path, which no rule overturns (`_check_gh`)
+    - In bash, the value is any text:
+      - The rest of a URL in the endpoint `"http$s"`: gh requests an endpoint that holds `://` from
+        the host it names
+        - With a file's text in `s`, as in `s=$(printf '://<host>/'; cat f)`, gh 2.89.0 sent it to
+          that host, without the token
+      - `raphql` in the endpoint `"g$v"`, for which gh 2.89.0 built a GET to `/graphql`
+      - `@path` in `-F "q=$q"`, which gh reads and sends
+    - Under zsh's `GLOB_SUBST`, a `|` in an unquoted value alternates within a path component,
+      and the matches can be several words: beside files `+5m` and `-XDELETE`, `--cache 1h$v`
+      with `v='x|+5m|-XDELETE'` was `--cache +5m -XDELETE`, for which gh 2.89.0 built a DELETE
+    - A value the command sets is read in its place, as for `--jq` below (`_unread_words`)
+    - Past the start of a path it is read as any text, as `$sha` in
+      `"repos/o/r/commits/$sha/check-runs"` (`UNREAD_IN_A_PATH`)
+      - Only where the command spells the start, `repos/` or `/repos/` (`REST_PATH_START`): Go reads
+        a URL's scheme only in front of the first `/`, so gh made no request for `"repos/o/$s"`
+        with `s=x://127.0.0.1:<port>/`
+        - Not after any `/`: `"http:/$s"` reached the host in `s`
+      - Only where the value is one word whatever it holds (`ONE_WORD_EXPANSION`): a quoted `$s`,
+        `${s%%/*}` or `${s:0:7}`
+        - Not `"repos/$@"` or `"repos/${a[@]}"`, nor zsh's `"repos/$=s"`: several words, where a
+          later `-XDELETE` is a flag
+      - At a cost: a file's text, or a secret the environment holds, can reach the API's host in the
+        path, as it can through a path Claude writes
+    - At a cost: a value from a substitution or the environment anywhere else, as in
+      `-f "q=$q"`, which gh sends as it is, and an operator in a path, as `${s:-x}`
+    - And a word a shell may rewrite through a tilde, or through an operator of zsh's
+      `EXTENDED_GLOB`
+      - A `~` where a shell may expand it (`_tilde_may_start`): with only text that may be empty
+        between it and the start, an `=` or a `:`
+        - zsh expands it after the word's expansions: zsh 5.9 made `""~/x`, and `$v~/x` with
+          `v=`, the home directory's `x`
+        - And so after a value that may end with an `=` or a `:`: zsh 5.9 made `q=x$v~/y` with
+          `v=a:` the home directory's `y`
+        - Not `HEAD~1` or `contents/~/x`, which bash 5.2.21 and zsh 5.9 passed as written
+        - At a cost: `q=a=~/c` and `a:~/x`, which neither shell expands
+      - A `#` or a `^`, and a `~` after the start beside a wildcard
+        (`_zsh_glob_operator_applies`): zsh 5.9 made the endpoint `g#raphql` into `graphql`
+        beside a file of that name
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each
       value (`_gh_loop_turns`)
+      - A header after `do`, `then` or `{` too, as in a nested loop (#178)
+        - Only where every use is in the body that holds it (`_body_end`)
+        - At a cost: `for x in a; do for n in 1 2; do true; done; done; gh issue view $n` is
+          read as written
+      - And a loop around a substitution, in the substitution's body, as in
+        `for n in 72 69; do echo "$(gh issue view $n)"; done` (#178)
+        - Not where the body binds the name again
       - Only where every word the shell rewrites is such a use
         - Beside a `$x` no loop binds, the command is read as written
           - So a `--jq "$f"` there is refused outright
@@ -335,9 +402,22 @@ insists on its own filename, symlink to this file rather than copying it.
       - As bash puts it in: a word zsh rewrites otherwise is refused, as for a subscript or a
         modifier after an unbraced `$a`, in `"$a[1]"` or `"$a:h"`, or an operator of
         `EXTENDED_GLOB`, unquoted or in a value an unquoted expansion puts in
+        - And in such a value, an alternation or a numeric range, which `GLOB_SUBST` alone
+          matches (`ZSH_PATTERN_IN_A_VALUE`): `'.'$q` with `q='"x|env|y"'` is `."x`, `env` or
+          `y"`, so zsh may pass `--jq env`
+        - And a value where `MAGIC_EQUAL_SUBST` may read an `=cmd`: zsh expands one that starts
+          an expression, after a word's first unquoted `=`, a value's own included, and after
+          each `:` that follows it
+          - A value that starts with `=`, or holds `==` or `:=`: `.a=$v` with `v='=ls'` is
+            `.a=/usr/bin/ls`, and `.x=$v` with `v='a:=ls'` is `.x=a:/usr/bin/ls`
+          - A value that holds `=` where the word holds another after it, which a `:` may
+            start: `x${v}:=ls` with `v='a=b'` is `xa=b:/usr/bin/ls`
+          - At a cost: `'.a='$v`, and `x${v}=ls` with `v='a=b'`, which zsh 5.9 left as they were
         - Spliced whole too, as `$q` in `q=.x#^b; gh api repos/o/r --jq $q`: `GLOB_SUBST` makes
           the value's word eligible for filename generation, and for the expansion of a `~` and
           of a leading `=`
+          - A `|` or a `<` too, though `_literal_assignments` splices no value that holds one
+          - And a `==` or a `:=`, as in `q='.a==ls'` and `q='.x=a:=ls'`
   - Operators can drop native `Bash(gh ... view|list *)` allow rules for the subcommands the hook
     reads
     - A native rule still approves `--jq '$ENV.GH_TOKEN'`, and only a native deny rule stops that
