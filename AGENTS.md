@@ -135,6 +135,12 @@ insists on its own filename, symlink to this file rather than copying it.
     - An operand below a value the hook didn't read isn't walked: the residual of `grep -r x "$d"`
     - A wildcard operand is matched every way a startup file can make the shell read it
       (`_glob_matches`); one it can't bound, such as `**`, is walked from its literal directory
+  - An assigned value stands in a path as the command assigns it, the blanks at its edges included
+    (`_ReadScope`)
+    - Unquoted, the shell splits the word there: `d='. '; cat $d/etc/hostname` reads `.` and
+      `/etc/hostname`
+    - Quoted, the blank is part of the path: `"$d/x"` with `d='<scratchpad> '` is in a directory
+      beside the scratchpad
   - A wildcard the shell expands reads what it matches, which can be a link out, as `k*` is
     with `k -> ~/.ssh`
     - Both layers read each path it may match, `_glob_matches`' way, as a literal path is read,

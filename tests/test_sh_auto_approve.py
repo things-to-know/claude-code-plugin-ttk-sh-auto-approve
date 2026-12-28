@@ -5759,6 +5759,24 @@ class RefusesReadsOutsideTheWorkingDirectories(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused(command)
 
+    def test_a_value_with_a_blank_at_an_edge(self):
+        """The hook put an assigned value into a path with the blanks at its edges dropped, so
+        `d='. '; cat $d/etc/hostname` was a path below the working directory to it, where bash
+        splits the word at the blank and reads `.` and `/etc/hostname`. In quotes the blank is
+        part of the path, whose component is another name: a directory `docs `, not `docs`."""
+        for control, command in (
+            ("d='.'; cat $d/etc/hostname", "d='. '; cat $d/etc/hostname"),
+            ("d='.'; cat ${d}/etc/hostname", "d='. '; cat ${d}/etc/hostname"),
+            ("d='.'; cat $d/etc/hostname", "d='.\t'; cat $d/etc/hostname"),
+            ("d='docs'; grep -r x $d/etc", "d='docs '; grep -r x $d/etc"),
+            ("d='/etc'; cat .$d/hostname", "d=' /etc'; cat .$d/hostname"),
+            ("a=.; b=; cat $a$b/etc/hostname", "a=.; b=' '; cat $a$b/etc/hostname"),
+            (f"d='{ROOT}'; cat \"$d/x\"", f"d='{ROOT} '; cat \"$d/x\""),
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(control, "the control")
+                self.assert_refused(command, "bash reads a path out of the read roots")
+
     def test_a_list_of_paths_grep_reads_from_a_file(self):
         r"""ugrep's `--from` searches each path a file or stdin lists, and no word of the command
         names them, as with `xargs grep`. Claude Code's `grep` function hands it to ugrep: on
@@ -9737,6 +9755,25 @@ class ApprovesAMkdirOrTouchInTheScratchpad(Verdicts, unittest.TestCase):
                     (f"touch -d '2020*' {s}/x", f"touch -d 2020* {s}/x"),
                     (f"timeout 5 touch {s}/x", "timeout 5 touch README.md"),
                     (f"touch {s}/x", "touch -"),
+                )
+            )
+
+    def test_a_value_with_a_blank_at_an_edge(self):
+        """Its blank ends the path where the value is unquoted, as bash splits it there, and is
+        part of the path in quotes: `$d<dir>/x` with `d='<scratch> '` makes `<dir>/x`, and
+        `"$d/x"` makes a directory `<scratch> ` beside the scratchpad. The hook dropped it, and
+        approved each as a path in the scratchpad. A no-break space is no blank to a shell, and is
+        part of the path either way."""
+        with self._scratch() as (s, _):
+            out = s.parent.parent / "outside"
+            self._pairs(
+                (
+                    (f"d='{s}'; mkdir -p $d{out}/x", f"d='{s} '; mkdir -p $d{out}/x"),
+                    (f"d='{s}'; touch $d{out}/x", f"d='{s} '; touch $d{out}/x"),
+                    (f"d='{s}'; mkdir -p \"$d/x\"", f"d='{s} '; mkdir -p \"$d/x\""),
+                    (f"d='{s}'; mkdir -p \"$d/x\"", f"d=' {s}'; mkdir -p \"$d/x\""),
+                    (f"d='{s}'; touch \"$d/x\"", f"d='{s} '; touch \"$d/x\""),
+                    (f"d='{s}'; touch \"$d/x\"", f"d='{s}\u00a0'; touch \"$d/x\""),
                 )
             )
 

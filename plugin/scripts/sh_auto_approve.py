@@ -8569,6 +8569,7 @@ class _ReadScope:
     """Where a reader may read from, and what is known about the command's variables."""
 
     __slots__ = (
+        "assigned",
         "backgrounds",
         "bases",
         "git",
@@ -8579,14 +8580,13 @@ class _ReadScope:
         "run_bases",
         "settings",
         "spells_escape",
-        "splice_vars",
     )
 
     def __init__(
         self,
         roots: list[str],
         bases: list[str],
-        splice_vars: dict[str, list[str]],
+        assigned: dict[str, str],
         loop_values: dict[str, list[str]],
         *,
         run_bases: list[str],
@@ -8608,7 +8608,9 @@ class _ReadScope:
         # redirect; see `_working_directories`. No default: `bases` would put the project back,
         # where the session's working directory is another (#75)
         self.run_bases = run_bases
-        self.splice_vars = splice_vars
+        # Each value as the command assigns it, the blanks at its edges included, which `_fields`
+        # splits an unquoted use at and a quoted one keeps in the path
+        self.assigned = assigned
         self.loop_values = loop_values
         # Whether any word of the command spells a terminal escape, which makes every value
         # `echo` or `printf` expands one that may carry it; see `TERMINAL_CONTROL_BYTE`.
@@ -8758,8 +8760,8 @@ def _resolve_variables(text: str, scope: _ReadScope) -> list[str] | None:
             name = match.group(1) or match.group(2)
             if name == "HOME":
                 values = [_home()]
-            elif name in scope.splice_vars:
-                values = [" ".join(scope.splice_vars[name])]
+            elif name in scope.assigned:
+                values = [scope.assigned[name]]
             elif name in scope.loop_values:
                 values = scope.loop_values[name]
             else:
@@ -11090,7 +11092,7 @@ def _classify_with(command: str, depth: int, inherited: _ShellState | None) -> N
     scope = _ReadScope(
         roots=roots,
         bases=state.bases,
-        splice_vars=splice_vars,
+        assigned={name: assigned[name] for name in splice_vars},
         loop_values={**picked, **loop_values},
         spells_escape=bool(TERMINAL_CONTROL_SPELLED.search(command)),
         settings=settings,
