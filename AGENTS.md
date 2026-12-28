@@ -314,6 +314,11 @@ insists on its own filename, symlink to this file rather than copying it.
           document is read as written, `$q`
     - No `-F` document with a placeholder gh fills in from the repository
       (`GH_FIELD_PLACEHOLDER`): git lets a branch's name hold `"` and `}`
+  - No word after `gh` binds a name of the shell (`_bindings`): a field's key is often the name of
+    its value, as in `-f q="$q"`
+    - Any other program's `name=` argument still counts as a binding, as in `make q=1`, which
+      leaves `q` a value the hook doesn't read
+    - At a cost: `gh`'s own behind a wrapper, as in `timeout 5 gh api ... -f q="$q"`
   - It reads these subcommands itself, flag by flag (`GH_READ_SPECS`): `pr view|list|diff|checks`,
     `run list|view`, `issue view|list`, `repo view` and `search issues|prs`
     - With a whole-word `$n` or `"$n"` that a `for` loop over literal words binds, once for each

@@ -12898,6 +12898,43 @@ class ReadsGhGraphqlQueries(Verdicts, unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_refused_outright(command)
 
+    def test_a_field_whose_key_is_the_name_of_its_value(self):
+        """`-F n="$n"` binds no `n`: a word after `gh` is an argument, and `gh` is no builtin. The
+        hook counted it as a binding, as it counts `make q=1`, so the loop's name had 2 and its
+        value was one the hook didn't read. Under bash's `set -k` the word goes into `gh`'s
+        environment, and the shell's `n` keeps its value: checked on bash 5.2.21. A binding the
+        shell makes still counts, and so does such a word after any other program, a wrapper of
+        `gh` such as `timeout` included, at a cost."""
+        query = "gh api graphql -f query='query($n: Int!) { a(n: $n) { b } }'"
+        for control in (
+            f'for n in 1 2; do {query} -F n="$n"; done',
+            f"for n in 1 2; do {query} -F n=$n; done",
+            f'n=1; {query} -F n="$n"',
+            f'for n in 1 2; do gh pr view $n -R o/r; {query} -F n="$n"; done',
+            'for f in .a .b; do gh api search/issues -X GET -f f=1 --jq "$f"; done',
+            'd=docs; gh api search/issues -X GET -f d=1; cat "$d/install.md"',
+        ):
+            with self.subTest(control=control):
+                self.assert_allowed(control)
+        with operator_rules(allow=["Bash(export *)", "Bash(read *)", "Bash(make *)"]):
+            self.assert_allowed(f'for n in 1 2; do export m=3; {query} -F n="$n"; done', "control")
+            for command in (
+                f'for n in 1 2; do n=$(cat f); {query} -F n="$n"; done',
+                f'for n in 1 2; do export n=3; {query} -F n="$n"; done',
+                f'for n in 1 2; do read n; {query} -F n="$n"; done',
+                f'for n in 1 2; do make n=3; {query} -F n="$n"; done',
+                f'for n in 1 2; do echo n=3; {query} -F n="$n"; done',
+                f'for n in 1 2; do timeout 5 {query} -F n="$n"; done',
+            ):
+                with self.subTest(command=command):
+                    self.assert_refused_outright(command)
+        for command in (
+            'd=/etc; gh api search/issues -X GET -f d=docs; cat "$d/hostname"',
+            'q=-o; gh api search/issues -X GET -f q=1; sort "${q}ut" in',
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(command, "the value the shell holds, not the field's")
+
     def test_a_field_zsh_rewrites_where_bash_does_not_is_refused(self):
         r"""A value the command sets is read as bash puts it in, so a field zsh rewrites otherwise
         is refused outright. zsh reads a subscript or a modifier after an unbraced `$q`: with

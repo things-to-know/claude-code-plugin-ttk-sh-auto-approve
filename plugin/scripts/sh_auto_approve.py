@@ -2178,6 +2178,9 @@ def _bindings(segments: list[list[str]], parts: list[tuple[str, str]]) -> dict[s
 
     - every word shaped as `name=`, wherever it stands: after `then` or `{`, and as an argument
       such as `make q=1`, which costs only a refusal of a word that uses `q`
+      - but no argument of `gh`, a program of its own, which binds no name of the shell: a field
+        is a `key=value`, whose key is often the name of the value it holds, as in `-f q="$q"`.
+        bash's `set -k` puts such a word in `gh`'s environment alone
     - every name a `for` header binds, `_header`, wherever the `for` stands
     - each name a builtin binds: `NAME_OPERAND_BINDERS`, `NAME_OPTION_BINDERS`,
       `IMPLICIT_BINDINGS`, the second operand of `getopts`, and each name `let` assigns
@@ -2199,9 +2202,11 @@ def _bindings(segments: list[list[str]], parts: list[tuple[str, str]]) -> dict[s
         start = _program_index(segment)
         program = _expand(segment[start], parts) if start is not None else ""
         # A builtin's own words are read by `_builtin_names`; anywhere else, a word shaped as
-        # `name=` counts
+        # `name=` counts, but for `gh`'s arguments
         binder = start is not None and _binds(program)
-        end = start + 1 if start is not None and binder else len(segment)
+        end = len(segment)
+        if start is not None and (binder or program == "gh"):
+            end = start + 1
         names: list[str] = []
         for index, word in enumerate(segment[:end]):
             if word in WORD_LIST_HEADS:
